@@ -6,7 +6,7 @@
     WebServer server(80);
 #endif
 
-IPAddress local_IP(192, 168, 1, 5);
+IPAddress local_IP(192, 168, 1, 2);
 IPAddress gateway(192, 168, 1, 1);
 IPAddress subnet(255, 255, 255, 0);
 IPAddress primaryDNS(94, 140, 14, 49); // AdGuard DNS
