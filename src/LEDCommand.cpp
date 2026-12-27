@@ -1,6 +1,6 @@
 #include <utility>
 
-#include "ledCommand.h"
+#include "LEDCommand.h"
 
 LEDCommand::LEDCommand(Runnable taskToRun, bool isMultiRun, String commandName) {
     this->taskToRun = std::move(taskToRun);
