@@ -2,7 +2,12 @@
 
 #define DEFAULT_WOL_MAC_ADDRESS {0xbc, 0xe9, 0x2f, 0x7c, 0xde, 0xf0}
 
-#ifdef ARDUINO_ARCH_ESP32
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define GREEN_PIN 42
+#define RED_PIN 41
+#define BLUE_PIN 40
+#define WHITE_PIN 39
+#elif defined(CONFIG_IDF_TARGET_ESP32)
 #define GREEN_PIN 19
 #define RED_PIN 18
 #define BLUE_PIN 5
