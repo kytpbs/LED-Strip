@@ -28,7 +28,7 @@ void setupOTA() {
     cloudCLI.print("CURRENT IP: " + WiFi.localIP().toString());
 
     server.on("/", [] {
-        server.sendHeader("Location", "/app");
+        server.sendHeader("Location", "/app/index.html");
         server.send(302);
     });
 

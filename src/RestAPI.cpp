@@ -21,15 +21,7 @@ void setupAPI(LedStrip& ledStrip) {
     }
     // I setup the main app here, but it can be done in any other place
 
-    server.on("/app", HTTP_GET, [] () {
-        File file = SPIFFS.open("/index.html", "r");
-        if (!file || file.isDirectory() || file.size() == 0) {
-            server.send(500, "text/html", "Failed to open file");
-            cloudCLI.debugPrint("Failed to open index.html file");
-            return;
-        }
-        server.send(200, "text/html", file.readString());
-    });
+    server.serveStatic("/app/", SPIFFS, "/"); // serve all files in the data folder under /app path
 
     server.on("/api/mode", HTTP_GET, [] () {
         char buf[32];
