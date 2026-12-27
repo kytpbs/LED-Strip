@@ -11,7 +11,9 @@ LedStrip::LedStrip(uint8_t redPin, uint8_t greenPin, uint8_t bluePin, uint8_t wh
     pinMode(whitePin, OUTPUT);
 
 #ifdef ARDUINO_ARCH_ESP32
-    analogWriteFrequency(2000);
+    for (uint8_t pin : {redPin, greenPin, bluePin, whitePin}) {
+        analogWriteFrequency(pin, 2000);
+    }
 #endif
 
     this->redPin = SmoothPin(redPin);
