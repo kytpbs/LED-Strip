@@ -1,6 +1,12 @@
 #include <Arduino.h>
-/* import Arduino IoT Cloud library before any other library, 
-  ! cause or else it will not compile for some reason */
+#ifdef ARDUINO_ARCH_ESP32
+/* WebServer.h must come before ArduinoIoTCloud.h: with OTA enabled, the cloud library pulls in
+  ArduinoHttpClient's cut-down http_parser.h, which has the same include guard as the ESP-IDF one
+  that WebServer.h needs */
+#include <WebServer.h>
+#endif
+/* import Arduino IoT Cloud library before our own headers,
+  ! arduino_secrets.h defines PASSWORD, which clashes with an enum in the library */
 #include <ArduinoIoTCloud.h>
 #include "CloudSerial.h" // private library, on lib/CloudSerial
 #include "OTA_System.h"
