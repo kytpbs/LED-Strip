@@ -37,6 +37,15 @@ void stripController::updateLEDStatus(LedStrip* strip, Status status) {
             // blink orange when in error
             strip->fillColor(SimpleColor(255, 165, 0, 0));
             break;
+        case CONNECTED_NO_INTERNET:
+            // Fill red color when no internet connection is detected. because
+            // We expect it to take a while to reconnect and red won't hurt eyes
+            // the expected behavior is local-only control until the internet is back,
+            // so it won't be blinking and won't be too annoying
+            strip->fillColor(SimpleColor(255, 0, 0, 0));
+            strip->changeModeTo(Modes::Normal);
+            lastStatus = status;
+            return;
     }
     strip->changeModeTo(Modes::Blink);
     lastStatus = status;

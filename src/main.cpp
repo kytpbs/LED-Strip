@@ -27,6 +27,7 @@ void onCloudConnect();
 void onCloudDisconnect();
 void cloudSetup();
 
+void updateCloud();
 void handleWiFiStatus();
 void syncStripToCloud();
 void printColorChange();
@@ -95,7 +96,7 @@ void cloudSetup() {
 
 void loop() {
   // First updateLEDStatus, as it will change the color of the strip or the mode
-  ArduinoCloud.update();
+  updateCloud();
   // Separately check wifi status just in case something has gone wrong with arduino cloud
   // and we want to be able to OTA
   handleWiFiStatus();
@@ -107,6 +108,37 @@ void loop() {
   }
   // handle OTA updates, only if we are connected to the wifi and the led is not changing due to it taking to much of the loopTime
   if (connectedToCloud) handleOTA();
+}
+
+void updateCloud() {
+  static long retry_count = 0;
+  if (syncedToCloud || !WiFi.isConnected()) {
+    ArduinoCloud.update();
+    return;
+  }
+
+  // retry a couple times and for at least 20 seconds before waiting
+  static long retry_start_time = 0;
+  if (retry_count++ < 5 || (millis() - retry_start_time < 10 * 1000)) {
+    Serial.println("Trying to retry connection to Cloud...");
+    ArduinoCloud.update();
+    return;
+  }
+
+  // If the cloud isn't responding back while connected to the internet,
+  // Wait 2 minutes before syncing to cloud. This is needed cause ArduinoCloud.update() blocks a lot when internet doesn't work
+  // Expected solution is to use the local dashboard to control the app when the internet is down
+  static long lastCloudCheck = -2 * 60 * 1000; // static makes it not change value between func calls, and set to high negative value to make it run immediately on the first loop
+  if (millis() - lastCloudCheck > 2 * 60 * 1000) {
+    // Set status to no internet, and ArduinoCloud.update() will change it if we connect till the next stripController::updateLEDStatus() call
+    ledStatus = stripController::Status::CONNECTED_NO_INTERNET;
+
+    Serial.println("Waiting For Internet Connection...");
+    ArduinoCloud.update();
+    retry_count = 0;
+    retry_start_time = millis();
+    lastCloudCheck = millis();
+  }
 }
 
 void handleWiFiStatus() {

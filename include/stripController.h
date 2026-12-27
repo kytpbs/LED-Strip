@@ -11,6 +11,7 @@ enum Status {
     CONNECTED,
     SYNCED,
     OTA,
+    CONNECTED_NO_INTERNET,
     ERROR = -1,
 };
 
