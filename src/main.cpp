@@ -76,7 +76,9 @@ void cloudSetup() {
   // Defined in thingProperties.h
   initProperties();
   cloudCLI.begin(&cloudSerial);
+#ifndef DHCP_ENABLED
   configureWiFi();
+#endif
 
   // Connect to Arduino IoT Cloud
   ArduinoCloud.begin(ArduinoIoTPreferredConnection);
