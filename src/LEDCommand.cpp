@@ -2,37 +2,25 @@
 
 #include "LEDCommand.h"
 
-LEDCommand::LEDCommand(Runnable taskToRun, bool isMultiRun, String commandName) {
-    this->taskToRun = std::move(taskToRun);
-    this->isMultiRun = isMultiRun;
-    this->commandName = std::move(commandName);
-}
+LEDCommand::LEDCommand(Runnable taskToRun, bool runsForever, String commandName)
+    : taskToRun(std::move(taskToRun)), runsForever(runsForever), commandName(std::move(commandName)) {}
 
-LEDCommand::LEDCommand(Runnable toRun, int runTimes, String name) {
-    this->taskToRun = std::move(toRun);
-    this->commandName = std::move(name);
-    this->runTimes = runTimes;
+LEDCommand::LEDCommand(Runnable toRun, int runTimes, String commandName)
+    : taskToRun(std::move(toRun)), runsForever(false), commandName(std::move(commandName)), runTimes(runTimes) {}
 
-    this->isMultiRun = true;
-}
+LEDCommand::LEDCommand(Runnable&& toRun, String commandName)
+    : taskToRun(std::move(toRun)), runsForever(true), commandName(std::move(commandName)) {}
 
 bool LEDCommand::hasEnded() {
-    if (!isMultiRun) return true;
+    if (runsForever) return false;
 
-    // has run the specified amount
-    if (runTimes == 0) return true;
-
-    // reduce the amount of runTimes
-    if (runTimes > 0) runTimes--;
-
-    // Continue
-    return false;
+    return --runTimes <= 0;
 }
 
-void LEDCommand::execute() {
+void LEDCommand::execute() const {
     this->taskToRun();
 }
 
-String LEDCommand::getName() {
+const String& LEDCommand::getName() const {
     return this->commandName;
 }

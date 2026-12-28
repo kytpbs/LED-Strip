@@ -179,7 +179,7 @@ void syncStripToCloud() {
 
   // Sync color
   color.setSwitch(true);
-  color.setHue(stripColor.getHue());
+  color.setHue(static_cast<int>(hue));
   color.setSaturation(sat);
   color.setBrightness(bri);
 }

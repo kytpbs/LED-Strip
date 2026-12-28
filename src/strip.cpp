@@ -32,10 +32,10 @@ void LedStrip::update() {
         return;
     }
 
-    auto command = this->callList.front();
+    auto& command = this->callList.front();
     command.execute();
     if (command.hasEnded()) {
-        this->callList.erase(this->callList.begin());
+        this->callList.pop_front();
     }
 }
 
@@ -103,14 +103,14 @@ void LedStrip::setNightMode(bool active) {
     }
 }
 
-SimpleColor LedStrip::getCurrentColor() {
+SimpleColor LedStrip::getCurrentColor() const {
     return SimpleColor(255 - this->redPin.getTargetValue(),
                         255 - this->greenPin.getTargetValue(),
                         255 - this->bluePin.getTargetValue(),
                         255 - this->whitePin.getTargetValue());
 }
 
-void LedStrip::getRGB(uint8_t &r, uint8_t &g, uint8_t &b) {
+void LedStrip::getRGB(uint8_t &r, uint8_t &g, uint8_t &b) const {
     r = 255 - this->redPin.getTargetValue();
     g = 255 - this->greenPin.getTargetValue();
     b = 255 - this->bluePin.getTargetValue();
@@ -200,16 +200,16 @@ void LedStrip::switchToRandomColorSwitch() {
     },true, "RandomColorSwitch"));
 }
 
-void LedStrip::addToCallList(const LEDCommand& command) {
-    this->callList.push_back(command);
+void LedStrip::addToCallList(LEDCommand&& command) {
+    this->callList.push_back(std::move(command));
 }
 
-void LedStrip::changeCallListTo(const LEDCommand& command) {
+void LedStrip::changeCallListTo(LEDCommand&& command) {
     this->callList.clear();
-    this->callList.push_back(command);
+    this->callList.push_back(std::move(command));
 }
 
-bool LedStrip::isChanging() {
+bool LedStrip::isChanging() const {
     return this->redPin.isChanging() || this->greenPin.isChanging() || this->bluePin.isChanging() || this->whitePin.isChanging();
 }
 

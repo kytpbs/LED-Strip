@@ -46,8 +46,8 @@ class LedStrip {
         void switchToBreathe();
         void switchToRandomColorSwitch();
 
-        void addToCallList(const LEDCommand& command);
-        void changeCallListTo(const LEDCommand& command);
+        void addToCallList(LEDCommand&& command);
+        void changeCallListTo(LEDCommand&& command);
     public:
         LedStrip() = default;
         LedStrip(uint8_t redPin, uint8_t greenPin, uint8_t bluePin, uint8_t whitePin);
@@ -86,13 +86,13 @@ class LedStrip {
             blinkMillis = millis;
         }
 
-        Modes getCurrentMode() {
+        Modes getCurrentMode() const {
             return currentMode;
         };
 
-        SimpleColor getCurrentColor();
+        SimpleColor getCurrentColor() const;
         SimpleColor getTargetColor() const { return currentColor; };
-        bool isChanging();
+        bool isChanging() const;
         bool isNightMode();
-        void getRGB(uint8_t &r, uint8_t &g, uint8_t &b);
+        void getRGB(uint8_t &r, uint8_t &g, uint8_t &b) const;
 };
