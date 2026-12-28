@@ -57,12 +57,12 @@ union MacAddress {
 
     String toString() {
         char buf[18];
-        snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", b0, b1, b2, b3, b4, b5);
+        snprintf(buf, sizeof(buf), "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx", b0, b1, b2, b3, b4, b5);
         return String(buf);
     }
 
     static bool parse(const String &str, MacAddress &mac) {
-        return (sscanf(str.c_str(), "%x:%x:%x:%x:%x:%x", &mac.b0, &mac.b1, &mac.b2,
+        return (sscanf(str.c_str(), "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx", &mac.b0, &mac.b1, &mac.b2,
                        &mac.b3, &mac.b4, &mac.b5) == 6);
     }
 };
