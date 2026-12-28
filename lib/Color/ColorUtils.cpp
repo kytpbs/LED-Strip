@@ -72,6 +72,8 @@ void ColorUtils::getHSVfromRGB(uint8_t r, uint8_t g, uint8_t b, float& hue, floa
   } else if (imax == 2) {
     hue = 60 * (((temp[0] - temp[1]) / delta) + 4);
   }
+  // fmod keeps the sign, so pinks (more blue than green) come out negative
+  if (hue < 0) hue += 360;
 
   if (max == 0) {
     sat = 0;
