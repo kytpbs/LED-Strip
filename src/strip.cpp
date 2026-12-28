@@ -136,7 +136,7 @@ void LedStrip::instantChangeTo(SimpleColor color) {
 }
 
 void LedStrip::switchToRainbow() {
-    changeCallListTo(LEDCommand([=]() {
+    changeCallListTo(LEDCommand([this]() {
         if (this->isChanging()) {
             return;
         }
@@ -149,7 +149,7 @@ void LedStrip::switchToRainbow() {
 
 void LedStrip::switchToBlink() {
     isON = false;
-    changeCallListTo(LEDCommand([=]() {
+    changeCallListTo(LEDCommand([this]() {
         if (millis() - lastBlinkTime < this->blinkMillis) {
             return;
         }
@@ -169,7 +169,7 @@ void LedStrip::switchToBlink() {
 
 void LedStrip::switchToBreathe() {
     isON = false;
-    changeCallListTo(LEDCommand([=]() {
+    changeCallListTo(LEDCommand([this]() {
         if (this->isChanging()) {
             return;
         }
@@ -184,7 +184,7 @@ void LedStrip::switchToBreathe() {
 }
 
 void LedStrip::switchToRandomColorSwitch() {
-    changeCallListTo(LEDCommand([=]() {
+    changeCallListTo(LEDCommand([this]() {
         if (millis() - lastBlinkTime < this->blinkMillis) {
             return;
         }
