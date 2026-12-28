@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy"]
+# ///
+"""Make the LED strip react to whatever is playing on this computer.
+
+  brightness  how loud it is, scaled to the recent loudest part of the song
+  hue         the loudest frequency, red (bass) to violet (treble)
+  saturation  how much that frequency stands out from the rest
+
+Usage:
+  python3 tools/music_sync.py              stream to the strip
+  python3 tools/music_sync.py --preview    also show the color in the terminal
+  python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
+
+The strip goes back to its normal mode when the music stops or this script exits.
+"""
+
+import argparse
+import colorsys
+import json
+import math
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import numpy as np
+
+RATE = 48000
+HOP = 800  # samples per update, 60 updates a second
+DT = HOP / RATE
+
+# ---- Things to play with ----
+FFT_SIZE = 4096  # bigger separates bass notes better, but makes the hue react slower
+LOUDNESS_WINDOW = 1024
+LOW_HZ, HIGH_HZ = 60, 4000  # these map to the two ends of the hue range
+HUE_RANGE = 360  # degrees, 0 is red and 280 is violet
+HUE_SMOOTHING = 0.15  # seconds
+MIN_SATURATION = 0.50
+CONTRAST = 1.5  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
+FADE_TIME = 0.23  # seconds, how slowly the brightness falls after a beat
+GAIN_MEMORY = 10.0  # seconds, how slowly it adapts when the music gets quieter
+SILENCE_RMS = 3e-4
+SILENCE_HOLD = 2.0  # seconds of silence before giving the strip back
+
+DRGBW = 3  # packet type, see include/LiveStream.h
+LIVE_TIMEOUT = 2  # seconds the strip waits for us before going back to its normal mode
+MODE_OFF, MODE_NORMAL = -1, 0
+
+
+def a_weighting(hz):
+    """How loud each frequency sounds to a human ear. Without this the loudest one is nearly always bass."""
+    f2 = hz**2
+    return (
+        12194**2 * f2**2
+        / ((f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194**2))
+    )
+
+
+class Analyzer:
+    def __init__(self):
+        self.samples = np.zeros(FFT_SIZE)
+        self.window = np.hanning(FFT_SIZE)
+        hz = np.fft.rfftfreq(FFT_SIZE, 1 / RATE)
+        self.audible = (hz >= 40) & (hz <= 8000)
+        self.hz = hz[self.audible]
+        self.weights = a_weighting(self.hz)
+        self.peak_rms = SILENCE_RMS
+        self.position = 0.0  # 0 is LOW_HZ, 1 is HIGH_HZ
+        self.saturation = 1.0
+        self.value = 0.0
+        self.silent_for = SILENCE_HOLD  # leave the strip alone until something plays
+        self.loudest_hz = 0.0
+
+    def update(self, chunk):
+        """Returns (hue, saturation, value), each 0-1, or None when nothing is playing."""
+        self.samples = np.concatenate((self.samples[len(chunk):], chunk))
+        rms = math.sqrt(np.mean(self.samples[-LOUDNESS_WINDOW:] ** 2))
+
+        self.value *= math.exp(-DT / FADE_TIME)
+        if rms < SILENCE_RMS:
+            self.silent_for += DT
+            if self.silent_for >= SILENCE_HOLD:
+                return None
+        else:
+            self.silent_for = 0.0
+            self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
+            self.value = max(self.value, (rms / self.peak_rms) ** CONTRAST)
+            self._update_color()
+
+        return self.position * HUE_RANGE / 360, self.saturation, self.value
+
+    def _update_color(self):
+        spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
+        power = spectrum**2
+        total = power.sum()
+        if total <= 0:
+            return
+        peak = int(power.argmax())
+        self.loudest_hz = float(self.hz[peak])
+
+        position = math.log(self.loudest_hz / LOW_HZ) / math.log(HIGH_HZ / LOW_HZ)
+        position = min(max(position, 0.0), 1.0)
+        # a pure tone has nearly all of its power within 2 bins of the peak
+        share = power[max(peak - 2, 0):peak + 3].sum() / total
+        saturation = MIN_SATURATION + (1 - MIN_SATURATION) * min(share * 2, 1.0)
+
+        step = 1 - math.exp(-DT / HUE_SMOOTHING)
+        self.position += (position - self.position) * step
+        self.saturation += (saturation - self.saturation) * step
+
+
+def to_rgbw(hue, saturation, value):
+    """Same conversion as SimpleColor in lib/Color, so colors match the ones picked in the app."""
+    rgb = colorsys.hsv_to_rgb(hue, saturation, value)
+    return tuple(round(c * 255) for c in (*rgb, (1 - saturation) * value))
+
+
+class SystemAudio:
+    """Captures what the speakers are playing, and follows along when the default output changes."""
+
+    def __init__(self, device=None):
+        self.device = device
+        self.process = None
+        self.closed = False
+        if device is None:
+            threading.Thread(target=self._follow_default_output, daemon=True).start()
+
+    def chunks(self):
+        while not self.closed:
+            started = time.monotonic()
+            self.process = subprocess.Popen(
+                ["parec", f"--device={self.device or '@DEFAULT_MONITOR@'}", "--format=float32le",
+                 f"--rate={RATE}", "--channels=1", "--latency-msec=10", "--raw"],
+                stdout=subprocess.PIPE,
+            )
+            while len(data := self.process.stdout.read(HOP * 4)) == HOP * 4:
+                yield np.frombuffer(data, dtype="<f4")
+            self.process.wait()
+            if time.monotonic() - started < 1:
+                time.sleep(1)  # don't spin if the capture can't start
+
+    def _follow_default_output(self):
+        current = None
+        while not self.closed:
+            result = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True)
+            sink = result.stdout.strip()
+            if sink and current and sink != current and self.process:
+                self.process.terminate()  # chunks() starts it again on the new output
+            current = sink or current
+            time.sleep(2)
+
+    def close(self):
+        self.closed = True
+        if self.process:
+            self.process.terminate()
+
+
+class Strip:
+    def __init__(self, host, port):
+        self.host = host
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.connect((host, port))
+        self.turned_on_by_us = False
+        self.warned = False
+
+    def _api(self, path, body=None):
+        request = urllib.request.Request(
+            f"http://{self.host}/api/{path}",
+            data=None if body is None else str(body).encode(),
+            headers={"Content-Type": "text/plain"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    def prepare(self):
+        """The strip ignores live colors while it is off, so turn it on first."""
+        if self._api("mode")["mode"] != MODE_OFF:
+            return
+        if self._api("night-mode")["nightMode"]:
+            sys.exit("Night mode is on, so the strip stays dark. Turn it off and try again.")
+        self._api("mode", MODE_NORMAL)
+        self.turned_on_by_us = True
+
+    def show(self, rgbw, timeout=LIVE_TIMEOUT):
+        try:
+            self.socket.send(bytes((DRGBW, timeout, *rgbw)))
+        except ConnectionRefusedError:
+            if not self.warned:
+                print("\nThe strip is online but not listening for live colors. Is the new firmware on it?",
+                      file=sys.stderr)
+                self.warned = True
+        except OSError:
+            pass  # WiFi hiccup, the next color is only 17 ms away
+
+    def release(self):
+        self.show((0, 0, 0, 0), timeout=0)
+        if self.turned_on_by_us:
+            try:
+                self._api("mode", MODE_OFF)
+            except OSError as error:
+                print(f"Couldn't turn the strip back off: {error}", file=sys.stderr)
+
+
+def print_preview(hsv, analyzer):
+    if hsv is None:
+        text = "(silence)"
+    else:
+        r, g, b = (round(c * 255) for c in colorsys.hsv_to_rgb(*hsv))
+        bar = " " * round(hsv[2] * 40)
+        text = (f"{analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
+                f"val {hsv[2] * 100:3.0f}  \033[48;2;{r};{g};{b}m{bar}\033[0m")
+    print(f"\r\033[K{text}", end="", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--host", default="192.168.1.2", help="IP of the strip (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=21324, help="UDP port of the strip (default: %(default)s)")
+    parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
+    parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
+    parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
+    args = parser.parse_args()
+
+    # so that `kill` cleans up the same way Ctrl+C does
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    strip = None
+    if not args.dry_run:
+        strip = Strip(args.host, args.port)
+        try:
+            strip.prepare()
+        except OSError as error:
+            sys.exit(f"Can't reach the strip at {args.host}: {error}")
+
+    audio = SystemAudio(args.device)
+    analyzer = Analyzer()
+    print("Listening, press Ctrl+C to stop")
+    try:
+        for chunk in audio.chunks():
+            hsv = analyzer.update(chunk)
+            if strip and hsv:
+                strip.show(to_rgbw(*hsv))
+            if args.preview or args.dry_run:
+                print_preview(hsv, analyzer)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        audio.close()
+        if strip:
+            strip.release()
+
+
+if __name__ == "__main__":
+    main()
