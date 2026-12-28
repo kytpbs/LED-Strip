@@ -212,6 +212,9 @@ void printModeChange() {
     case Modes::Blink:
       Serial.println("Blink");
       break;
+    case Modes::RandomColorSwitch:
+      Serial.println("RandomColorSwitch");
+      break;
     case Modes::Off:
       Serial.println("Off");
       break;
