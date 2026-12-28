@@ -6,12 +6,14 @@
 """Make the LED strip react to whatever is playing on this computer.
 
   brightness  how loud it is, scaled to the recent loudest part of the song
-  hue         the loudest frequency, red (bass) to violet (treble)
+  hue         the loudest frequency, red (bass) to magenta (treble)
   saturation  how much that frequency stands out from the rest
+  beats       every kick flashes to full brightness and nudges the hue
 
 Usage:
   python3 tools/music_sync.py              stream to the strip
   python3 tools/music_sync.py --preview    also show the color in the terminal
+  python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
 
 The strip goes back to its normal mode when the music stops or this script exits.
@@ -28,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections import deque
 
 import numpy as np
 
@@ -39,14 +42,22 @@ DT = HOP / RATE
 FFT_SIZE = 4096  # bigger separates bass notes better, but makes the hue react slower
 LOUDNESS_WINDOW = 1024
 LOW_HZ, HIGH_HZ = 60, 4000  # these map to the two ends of the hue range
-HUE_RANGE = 360  # degrees, 0 is red and 280 is violet
+HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
 HUE_SMOOTHING = 0.15  # seconds
 MIN_SATURATION = 0.50
-CONTRAST = 1.5  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
+CONTRAST = 1.0  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
 FADE_TIME = 0.23  # seconds, how slowly the brightness falls after a beat
 GAIN_MEMORY = 10.0  # seconds, how slowly it adapts when the music gets quieter
 SILENCE_RMS = 3e-4
 SILENCE_HOLD = 2.0  # seconds of silence before giving the strip back
+
+BEAT_SENSITIVITY = 2.0  # lower catches softer beats, but also more false ones
+BEAT_MIN_GAP = 0.2  # seconds, so one kick isn't counted twice
+BEAT_FADE_TIME = 0.15  # seconds, how slowly the flash fades
+BEAT_HUE_KICK = 40  # degrees the hue jumps on a beat, 0 turns it off
+BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
+BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
+BEAT_TIMEOUT = 3.0  # seconds without a beat before the volume gets that brightness back
 
 DRGBW = 3  # packet type, see include/LiveStream.h
 LIVE_TIMEOUT = 2  # seconds the strip waits for us before going back to its normal mode
@@ -62,8 +73,42 @@ def a_weighting(hz):
     )
 
 
-class Analyzer:
+class BeatDetector:
+    """Finds kicks by looking for sudden rises in the bass, compared to the last 1.5 seconds."""
+
+    FFT_SIZE = 2048
+    MIN_RISE = 0.02  # ignores tiny wobbles when the bass is steady
+
     def __init__(self):
+        self.window = np.hanning(self.FFT_SIZE) * 4 / self.FFT_SIZE
+        hz = np.fft.rfftfreq(self.FFT_SIZE, 1 / RATE)
+        self.bass = (hz >= 30) & (hz <= 150)
+        self.previous = None
+        self.rises = deque(maxlen=round(1.5 / DT))
+        self.since_beat = math.inf
+
+    def update(self, samples):
+        """Takes the newest samples, already scaled to a steady volume. Returns True on a beat."""
+        self.since_beat += DT
+        # log, because a kick should count the same on top of loud and quiet bass
+        bass = np.log1p(10 * np.abs(np.fft.rfft(samples[-self.FFT_SIZE:] * self.window))[self.bass])
+        rise = 0.0 if self.previous is None else float(np.maximum(bass - self.previous, 0).mean())
+        self.previous = bass
+
+        beat = False
+        if len(self.rises) >= self.rises.maxlen // 3:
+            threshold = np.mean(self.rises) + BEAT_SENSITIVITY * np.std(self.rises)
+            beat = rise > max(threshold, self.MIN_RISE) and self.since_beat >= BEAT_MIN_GAP
+        self.rises.append(rise)
+        if beat:
+            self.since_beat = 0.0
+        return beat
+
+
+class Analyzer:
+    def __init__(self, beats_only=False):
+        self.beats_only = beats_only
+        self.beat_hue = 0.0  # degrees, only used by beats_only
         self.samples = np.zeros(FFT_SIZE)
         self.window = np.hanning(FFT_SIZE)
         hz = np.fft.rfftfreq(FFT_SIZE, 1 / RATE)
@@ -73,7 +118,11 @@ class Analyzer:
         self.peak_rms = SILENCE_RMS
         self.position = 0.0  # 0 is LOW_HZ, 1 is HIGH_HZ
         self.saturation = 1.0
-        self.value = 0.0
+        self.volume = 0.0
+        self.beats = BeatDetector()
+        self.flash = 0.0  # 1 right on a beat, then fades to 0
+        self.hue_kick = 0.0  # same, but for the hue
+        self.volume_limit = 1.0
         self.silent_for = SILENCE_HOLD  # leave the strip alone until something plays
         self.loudest_hz = 0.0
 
@@ -82,7 +131,9 @@ class Analyzer:
         self.samples = np.concatenate((self.samples[len(chunk):], chunk))
         rms = math.sqrt(np.mean(self.samples[-LOUDNESS_WINDOW:] ** 2))
 
-        self.value *= math.exp(-DT / FADE_TIME)
+        self.volume *= math.exp(-DT / FADE_TIME)
+        self.flash *= math.exp(-DT / BEAT_FADE_TIME)
+        self.hue_kick *= math.exp(-DT / BEAT_HUE_FADE_TIME)
         if rms < SILENCE_RMS:
             self.silent_for += DT
             if self.silent_for >= SILENCE_HOLD:
@@ -90,10 +141,23 @@ class Analyzer:
         else:
             self.silent_for = 0.0
             self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
-            self.value = max(self.value, (rms / self.peak_rms) ** CONTRAST)
+            self.volume = max(self.volume, (rms / self.peak_rms) ** CONTRAST)
             self._update_color()
+            if self.beats.update(self.samples / self.peak_rms):
+                self.flash = self.hue_kick = 1.0
+                self.beat_hue = (self.beat_hue + BEAT_HUE_KICK) % 360
 
-        return self.position * HUE_RANGE / 360, self.saturation, self.value
+        if self.beats_only:
+            return self.beat_hue / 360, 1.0, self.flash
+
+        # songs without a clear beat get the full brightness range for the volume
+        limit = 1 - BEAT_HEADROOM if self.beats.since_beat < BEAT_TIMEOUT else 1.0
+        self.volume_limit += (limit - self.volume_limit) * (1 - math.exp(-DT / 0.5))
+
+        base = self.volume * self.volume_limit
+        value = base + (1 - base) * self.flash if BEAT_HEADROOM > 0 else base
+        hue = (self.position * HUE_RANGE + self.hue_kick * BEAT_HUE_KICK) % 360 / 360
+        return hue, self.saturation, value
 
     def _update_color(self):
         spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
@@ -214,7 +278,8 @@ def print_preview(hsv, analyzer):
         r, g, b = (round(c * 255) for c in colorsys.hsv_to_rgb(*hsv))
         bar = " " * round(hsv[2] * 40)
         text = (f"{analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
-                f"val {hsv[2] * 100:3.0f}  \033[48;2;{r};{g};{b}m{bar}\033[0m")
+                f"val {hsv[2] * 100:3.0f}  "
+                f"{'BEAT' if analyzer.flash > 0.5 else '    '}  \033[48;2;{r};{g};{b}m{bar}\033[0m")
     print(f"\r\033[K{text}", end="", flush=True)
 
 
@@ -223,6 +288,8 @@ def main():
     parser.add_argument("--host", default="192.168.1.2", help="IP of the strip (default: %(default)s)")
     parser.add_argument("--port", type=int, default=21324, help="UDP port of the strip (default: %(default)s)")
     parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
+    parser.add_argument("--beats-only", action="store_true",
+                        help="only flash on beats, ignoring the volume and frequency")
     parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
     parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
     args = parser.parse_args()
@@ -239,7 +306,7 @@ def main():
             sys.exit(f"Can't reach the strip at {args.host}: {error}")
 
     audio = SystemAudio(args.device)
-    analyzer = Analyzer()
+    analyzer = Analyzer(args.beats_only)
     print("Listening, press Ctrl+C to stop")
     try:
         for chunk in audio.chunks():
