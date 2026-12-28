@@ -1,5 +1,7 @@
 #include "strip.h"
 
+#include <utility>
+
 
 bool isNightModeStored = false;
 
@@ -23,6 +25,14 @@ LedStrip::LedStrip(uint8_t redPin, uint8_t greenPin, uint8_t bluePin, uint8_t wh
 }
 
 void LedStrip::update() {
+    if (this->live) {
+        if (millis() - this->lastLiveTime < this->liveTimeoutMillis) {
+            return;
+        }
+        this->live = false;
+        changeModeTo(this->currentMode);
+    }
+
     this->redPin.update();
     this->greenPin.update();
     this->bluePin.update();
@@ -51,8 +61,21 @@ void LedStrip::instantFillColor(SimpleColor color) {
     rainbowHue = color.getHue();
 }
 
+void LedStrip::showLiveColor(SimpleColor color, unsigned long timeoutMillis) {
+    if (this->currentMode == Modes::Off) {
+        return;
+    }
+    this->live = true;
+    this->lastLiveTime = millis();
+    this->liveTimeoutMillis = timeoutMillis;
+    instantChangeTo(color);
+}
+
 void LedStrip::changeModeTo(Modes mode) {
     currentMode = mode;
+    if (mode == Modes::Off) {
+        this->live = false; // turning the strip off must win over a running stream
+    }
     // if we are in night mode, then nightModeChange can't update this.
     // meaning the user is changing the mode.
     if (mode != Modes::Off && !this->isNightMode()) {

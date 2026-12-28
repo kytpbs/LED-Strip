@@ -29,6 +29,10 @@ class LedStrip {
         uint8_t blinkMillis = 250; // used by blink and random color switch
         SimpleColor currentColor;
 
+        bool live = false; // true while something on the network is streaming colors to us
+        unsigned long lastLiveTime = 0;
+        unsigned long liveTimeoutMillis = 0;
+
         SmoothPin redPin;
         SmoothPin greenPin;
         SmoothPin bluePin;
@@ -75,6 +79,16 @@ class LedStrip {
          * @warning This will not be smooth, use fillColor for smooth color change
         */
         void instantFillColor(SimpleColor color);
+
+        /**
+         * @brief Instantly show a color on top of the current mode, without changing the saved color or mode.
+         * Goes back to the current mode when no new live color arrives in time. Ignored while the mode is Off.
+         * @param color color to show
+         * @param timeoutMillis how long to wait for the next live color
+        */
+        void showLiveColor(SimpleColor color, unsigned long timeoutMillis);
+
+        bool isLive() const { return live; }
 
         /**
          * @brief Change mode of led strip

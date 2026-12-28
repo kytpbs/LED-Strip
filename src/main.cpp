@@ -15,6 +15,7 @@
 #include "strip.h"
 #include "stripController.h"
 #include "RestAPI.h"
+#include "LiveStream.h"
 
 #include "commands/commands.h"
 
@@ -68,6 +69,7 @@ void onCloudConnect() {
   ledStatus = stripController::Status::CONNECTED;
   setupAPI(strip);
   setupOTA();
+  setupLiveStream();
 }
 
 void onCloudDisconnect() {
@@ -109,6 +111,7 @@ void loop() {
   // and we want to be able to OTA
   handleWiFiStatus();
   stripController::updateLEDStatus(&strip, ledStatus);
+  if (connectedToCloud) handleLiveStream(strip);
   strip.update();
   if (syncedToCloud) { // only print the queue if we are connected to the cloud, else we will lose the print queue.
     cloudCLI.handlePrintQueue(); // will print the queue if there is something to print, else will do nothing
@@ -164,7 +167,9 @@ void handleWiFiStatus() {
 }
 
 void syncStripToCloud() {
-  SimpleColor stripColor = strip.getCurrentColor();
+  // live colors change many times a second and are temporary, don't send them to the cloud
+  if (strip.isLive()) return;
+
   u_int8_t red, green, blue;
   strip.getRGB(red, green, blue);
   float hue, sat, bri;
