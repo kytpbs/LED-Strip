@@ -32,12 +32,13 @@ import time
 import urllib.request
 from collections import deque
 from collections.abc import Iterator
-from typing import Any
+from http.client import HTTPResponse
+from typing import IO, cast, final
 
 import numpy as np
 import numpy.typing as npt
 
-FloatArray = npt.NDArray[np.floating[Any]]
+FloatArray = npt.NDArray[np.floating]
 Chunk = npt.NDArray[np.float32]  # what parec sends us
 HSV = tuple[float, float, float]  # each 0-1
 RGBW = tuple[int, int, int, int]  # each 0-255
@@ -82,6 +83,7 @@ def a_weighting(hz: FloatArray) -> FloatArray:
     return weights
 
 
+@final
 class BeatDetector:
     """Finds kicks by looking for sudden rises in the bass, compared to the last 1.5 seconds."""
 
@@ -102,7 +104,7 @@ class BeatDetector:
         self.since_beat += DT
         # log, because a kick should count the same on top of loud and quiet bass
         bass = np.log1p(10 * np.abs(np.fft.rfft(samples[-self.FFT_SIZE:] * self.window))[self.bass])
-        rise = 0.0 if self.previous is None else float(np.maximum(bass - self.previous, 0).mean())
+        rise = 0.0 if self.previous is None else float(np.mean(np.maximum(bass - self.previous, 0)))
         self.previous = bass
 
         beat = False
@@ -115,6 +117,7 @@ class BeatDetector:
         return beat
 
 
+@final
 class Analyzer:
     def __init__(self, beats_only: bool = False) -> None:
         self.beats_only = beats_only
@@ -151,7 +154,7 @@ class Analyzer:
         else:
             self.silent_for = 0.0
             self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
-            self.volume = max(self.volume, (rms / self.peak_rms) ** CONTRAST)
+            self.volume = max(self.volume, math.pow(rms / self.peak_rms, CONTRAST))
             self._update_color()
             if self.beats.update(self.samples / self.peak_rms):
                 self.flash = self.hue_kick = 1.0
@@ -172,16 +175,16 @@ class Analyzer:
     def _update_color(self) -> None:
         spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
         power = spectrum**2
-        total = float(power.sum())
+        total = float(np.sum(power))
         if total <= 0:
             return
         peak = int(power.argmax())
-        self.loudest_hz = float(self.hz[peak])
+        self.loudest_hz = self.hz.item(peak)
 
         position = math.log(self.loudest_hz / LOW_HZ) / math.log(HIGH_HZ / LOW_HZ)
         position = min(max(position, 0.0), 1.0)
         # a pure tone has nearly all of its power within 2 bins of the peak
-        share = float(power[max(peak - 2, 0):peak + 3].sum()) / total
+        share = float(np.sum(power[max(peak - 2, 0):peak + 3])) / total
         saturation = MIN_SATURATION + (1 - MIN_SATURATION) * min(share * 2, 1.0)
 
         step = 1 - math.exp(-DT / HUE_SMOOTHING)
@@ -196,6 +199,7 @@ def to_rgbw(hue: float, saturation: float, value: float) -> RGBW:
     return round(r * 255), round(g * 255), round(b * 255), round(w * 255)
 
 
+@final
 class SystemAudio:
     """Captures what the speakers are playing, and follows along when the default output changes."""
 
@@ -214,10 +218,11 @@ class SystemAudio:
                  f"--rate={RATE}", "--channels=1", "--latency-msec=10", "--raw"],
                 stdout=subprocess.PIPE,
             )
-            assert self.process.stdout is not None  # always there with stdout=PIPE
-            while len(data := self.process.stdout.read(HOP * 4)) == HOP * 4:
+            stdout: IO[bytes] | None = self.process.stdout
+            assert stdout is not None  # always there with stdout=PIPE
+            while len(data := stdout.read(HOP * 4)) == HOP * 4:
                 yield np.frombuffer(data, dtype="<f4")
-            self.process.wait()
+            _ = self.process.wait()
             if time.monotonic() - started < 1:
                 time.sleep(1)  # don't spin if the capture can't start
 
@@ -237,6 +242,7 @@ class SystemAudio:
             self.process.terminate()
 
 
+@final
 class Strip:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -245,14 +251,14 @@ class Strip:
         self.turned_on_by_us = False
         self.warned = False
 
-    def _api(self, path: str, body: int | None = None) -> Any:
+    def _api(self, path: str, body: int | None = None) -> dict[str, object]:
         request = urllib.request.Request(
             f"http://{self.host}/api/{path}",
             data=None if body is None else str(body).encode(),
             headers={"Content-Type": "text/plain"},
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.load(response)
+        with cast(HTTPResponse, urllib.request.urlopen(request, timeout=5)) as response:
+            return cast(dict[str, object], json.load(response))
 
     def prepare(self) -> None:
         """The strip ignores live colors while it is off, so turn it on first."""
@@ -260,12 +266,12 @@ class Strip:
             return
         if self._api("night-mode")["nightMode"]:
             sys.exit("Night mode is on, so the strip stays dark. Turn it off and try again.")
-        self._api("mode", MODE_NORMAL)
+        _ = self._api("mode", MODE_NORMAL)
         self.turned_on_by_us = True
 
     def show(self, rgbw: RGBW, timeout: int = LIVE_TIMEOUT) -> None:
         try:
-            self.socket.send(bytes((DRGBW, timeout, *rgbw)))
+            _ = self.socket.send(bytes((DRGBW, timeout, *rgbw)))
         except ConnectionRefusedError:
             if not self.warned:
                 print("\nThe strip is online but not listening for live colors. Is the new firmware on it?",
@@ -278,7 +284,7 @@ class Strip:
         self.show((0, 0, 0, 0), timeout=0)
         if self.turned_on_by_us:
             try:
-                self._api("mode", MODE_OFF)
+                _ = self._api("mode", MODE_OFF)
             except OSError as error:
                 print(f"Couldn't turn the strip back off: {error}", file=sys.stderr)
 
@@ -295,19 +301,31 @@ def print_preview(hsv: HSV | None, analyzer: Analyzer) -> None:
     print(f"\r\033[K{text}", end="", flush=True)
 
 
+@final
+class Args(argparse.Namespace):
+    """The command line options and their defaults, filled in by argparse in main()."""
+
+    host: str = "192.168.1.2"
+    port: int = 21324
+    device: str | None = None
+    beats_only: bool = False
+    preview: bool = False
+    dry_run: bool = False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--host", default="192.168.1.2", help="IP of the strip (default: %(default)s)")
-    parser.add_argument("--port", type=int, default=21324, help="UDP port of the strip (default: %(default)s)")
-    parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
-    parser.add_argument("--beats-only", action="store_true",
-                        help="only flash on beats, ignoring the volume and frequency")
-    parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
-    parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
-    args = parser.parse_args()
+    _ = parser.add_argument("--host", default=Args.host, help="IP of the strip (default: %(default)s)")
+    _ = parser.add_argument("--port", type=int, default=Args.port, help="UDP port of the strip (default: %(default)s)")
+    _ = parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
+    _ = parser.add_argument("--beats-only", action="store_true",
+                            help="only flash on beats, ignoring the volume and frequency")
+    _ = parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
+    _ = parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
+    args = parser.parse_args(namespace=Args())
 
     # so that `kill` cleans up the same way Ctrl+C does
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     strip = None
     if not args.dry_run:
