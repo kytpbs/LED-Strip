@@ -31,8 +31,16 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Iterator
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
+
+FloatArray = npt.NDArray[np.floating[Any]]
+Chunk = npt.NDArray[np.float32]  # what parec sends us
+HSV = tuple[float, float, float]  # each 0-1
+RGBW = tuple[int, int, int, int]  # each 0-255
 
 RATE = 48000
 HOP = 800  # samples per update, 60 updates a second
@@ -64,13 +72,14 @@ LIVE_TIMEOUT = 2  # seconds the strip waits for us before going back to its norm
 MODE_OFF, MODE_NORMAL = -1, 0
 
 
-def a_weighting(hz):
+def a_weighting(hz: FloatArray) -> FloatArray:
     """How loud each frequency sounds to a human ear. Without this the loudest one is nearly always bass."""
     f2 = hz**2
-    return (
+    weights: FloatArray = (
         12194**2 * f2**2
         / ((f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194**2))
     )
+    return weights
 
 
 class BeatDetector:
@@ -78,16 +87,17 @@ class BeatDetector:
 
     FFT_SIZE = 2048
     MIN_RISE = 0.02  # ignores tiny wobbles when the bass is steady
+    HISTORY = round(1.5 / DT)  # updates
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.window = np.hanning(self.FFT_SIZE) * 4 / self.FFT_SIZE
         hz = np.fft.rfftfreq(self.FFT_SIZE, 1 / RATE)
         self.bass = (hz >= 30) & (hz <= 150)
-        self.previous = None
-        self.rises = deque(maxlen=round(1.5 / DT))
+        self.previous: FloatArray | None = None
+        self.rises: deque[float] = deque(maxlen=self.HISTORY)
         self.since_beat = math.inf
 
-    def update(self, samples):
+    def update(self, samples: FloatArray) -> bool:
         """Takes the newest samples, already scaled to a steady volume. Returns True on a beat."""
         self.since_beat += DT
         # log, because a kick should count the same on top of loud and quiet bass
@@ -96,8 +106,8 @@ class BeatDetector:
         self.previous = bass
 
         beat = False
-        if len(self.rises) >= self.rises.maxlen // 3:
-            threshold = np.mean(self.rises) + BEAT_SENSITIVITY * np.std(self.rises)
+        if len(self.rises) >= self.HISTORY // 3:
+            threshold = float(np.mean(self.rises) + BEAT_SENSITIVITY * np.std(self.rises))
             beat = rise > max(threshold, self.MIN_RISE) and self.since_beat >= BEAT_MIN_GAP
         self.rises.append(rise)
         if beat:
@@ -106,10 +116,10 @@ class BeatDetector:
 
 
 class Analyzer:
-    def __init__(self, beats_only=False):
+    def __init__(self, beats_only: bool = False) -> None:
         self.beats_only = beats_only
         self.beat_hue = 0.0  # degrees, only used by beats_only
-        self.samples = np.zeros(FFT_SIZE)
+        self.samples: FloatArray = np.zeros(FFT_SIZE)
         self.window = np.hanning(FFT_SIZE)
         hz = np.fft.rfftfreq(FFT_SIZE, 1 / RATE)
         self.audible = (hz >= 40) & (hz <= 8000)
@@ -126,7 +136,7 @@ class Analyzer:
         self.silent_for = SILENCE_HOLD  # leave the strip alone until something plays
         self.loudest_hz = 0.0
 
-    def update(self, chunk):
+    def update(self, chunk: Chunk) -> HSV | None:
         """Returns (hue, saturation, value), each 0-1, or None when nothing is playing."""
         self.samples = np.concatenate((self.samples[len(chunk):], chunk))
         rms = math.sqrt(np.mean(self.samples[-LOUDNESS_WINDOW:] ** 2))
@@ -159,10 +169,10 @@ class Analyzer:
         hue = (self.position * HUE_RANGE + self.hue_kick * BEAT_HUE_KICK) % 360 / 360
         return hue, self.saturation, value
 
-    def _update_color(self):
+    def _update_color(self) -> None:
         spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
         power = spectrum**2
-        total = power.sum()
+        total = float(power.sum())
         if total <= 0:
             return
         peak = int(power.argmax())
@@ -171,7 +181,7 @@ class Analyzer:
         position = math.log(self.loudest_hz / LOW_HZ) / math.log(HIGH_HZ / LOW_HZ)
         position = min(max(position, 0.0), 1.0)
         # a pure tone has nearly all of its power within 2 bins of the peak
-        share = power[max(peak - 2, 0):peak + 3].sum() / total
+        share = float(power[max(peak - 2, 0):peak + 3].sum()) / total
         saturation = MIN_SATURATION + (1 - MIN_SATURATION) * min(share * 2, 1.0)
 
         step = 1 - math.exp(-DT / HUE_SMOOTHING)
@@ -179,23 +189,24 @@ class Analyzer:
         self.saturation += (saturation - self.saturation) * step
 
 
-def to_rgbw(hue, saturation, value):
+def to_rgbw(hue: float, saturation: float, value: float) -> RGBW:
     """Same conversion as SimpleColor in lib/Color, so colors match the ones picked in the app."""
-    rgb = colorsys.hsv_to_rgb(hue, saturation, value)
-    return tuple(round(c * 255) for c in (*rgb, (1 - saturation) * value))
+    r, g, b = colorsys.hsv_to_rgb(hue, saturation, value)
+    w = (1 - saturation) * value
+    return round(r * 255), round(g * 255), round(b * 255), round(w * 255)
 
 
 class SystemAudio:
     """Captures what the speakers are playing, and follows along when the default output changes."""
 
-    def __init__(self, device=None):
+    def __init__(self, device: str | None = None) -> None:
         self.device = device
-        self.process = None
+        self.process: subprocess.Popen[bytes] | None = None
         self.closed = False
         if device is None:
             threading.Thread(target=self._follow_default_output, daemon=True).start()
 
-    def chunks(self):
+    def chunks(self) -> Iterator[Chunk]:
         while not self.closed:
             started = time.monotonic()
             self.process = subprocess.Popen(
@@ -203,14 +214,15 @@ class SystemAudio:
                  f"--rate={RATE}", "--channels=1", "--latency-msec=10", "--raw"],
                 stdout=subprocess.PIPE,
             )
+            assert self.process.stdout is not None  # always there with stdout=PIPE
             while len(data := self.process.stdout.read(HOP * 4)) == HOP * 4:
                 yield np.frombuffer(data, dtype="<f4")
             self.process.wait()
             if time.monotonic() - started < 1:
                 time.sleep(1)  # don't spin if the capture can't start
 
-    def _follow_default_output(self):
-        current = None
+    def _follow_default_output(self) -> None:
+        current: str | None = None
         while not self.closed:
             result = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True)
             sink = result.stdout.strip()
@@ -219,21 +231,21 @@ class SystemAudio:
             current = sink or current
             time.sleep(2)
 
-    def close(self):
+    def close(self) -> None:
         self.closed = True
         if self.process:
             self.process.terminate()
 
 
 class Strip:
-    def __init__(self, host, port):
+    def __init__(self, host: str, port: int) -> None:
         self.host = host
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.connect((host, port))
         self.turned_on_by_us = False
         self.warned = False
 
-    def _api(self, path, body=None):
+    def _api(self, path: str, body: int | None = None) -> Any:
         request = urllib.request.Request(
             f"http://{self.host}/api/{path}",
             data=None if body is None else str(body).encode(),
@@ -242,7 +254,7 @@ class Strip:
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.load(response)
 
-    def prepare(self):
+    def prepare(self) -> None:
         """The strip ignores live colors while it is off, so turn it on first."""
         if self._api("mode")["mode"] != MODE_OFF:
             return
@@ -251,7 +263,7 @@ class Strip:
         self._api("mode", MODE_NORMAL)
         self.turned_on_by_us = True
 
-    def show(self, rgbw, timeout=LIVE_TIMEOUT):
+    def show(self, rgbw: RGBW, timeout: int = LIVE_TIMEOUT) -> None:
         try:
             self.socket.send(bytes((DRGBW, timeout, *rgbw)))
         except ConnectionRefusedError:
@@ -262,7 +274,7 @@ class Strip:
         except OSError:
             pass  # WiFi hiccup, the next color is only 17 ms away
 
-    def release(self):
+    def release(self) -> None:
         self.show((0, 0, 0, 0), timeout=0)
         if self.turned_on_by_us:
             try:
@@ -271,7 +283,7 @@ class Strip:
                 print(f"Couldn't turn the strip back off: {error}", file=sys.stderr)
 
 
-def print_preview(hsv, analyzer):
+def print_preview(hsv: HSV | None, analyzer: Analyzer) -> None:
     if hsv is None:
         text = "(silence)"
     else:
@@ -283,7 +295,7 @@ def print_preview(hsv, analyzer):
     print(f"\r\033[K{text}", end="", flush=True)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="192.168.1.2", help="IP of the strip (default: %(default)s)")
     parser.add_argument("--port", type=int, default=21324, help="UDP port of the strip (default: %(default)s)")
