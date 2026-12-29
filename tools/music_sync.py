@@ -14,6 +14,7 @@ Usage:
   python3 tools/music_sync.py              stream to the strip
   python3 tools/music_sync.py --preview    also show the color in the terminal
   python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
+  python3 tools/music_sync.py --no-beats   ignore beats, only follow the volume and frequency
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
 
 The strip goes back to its normal mode when the music stops or this script exits.
@@ -119,7 +120,8 @@ class BeatDetector:
 
 @final
 class Analyzer:
-    def __init__(self, beats_only: bool = False) -> None:
+    def __init__(self, detect_beats: bool = True, beats_only: bool = False) -> None:
+        self.detect_beats = detect_beats
         self.beats_only = beats_only
         self.beat_hue = 0.0  # degrees, only used by beats_only
         self.samples: FloatArray = np.zeros(FFT_SIZE)
@@ -156,7 +158,7 @@ class Analyzer:
             self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
             self.volume = max(self.volume, math.pow(rms / self.peak_rms, CONTRAST))
             self._update_color()
-            if self.beats.update(self.samples / self.peak_rms):
+            if self.detect_beats and self.beats.update(self.samples / self.peak_rms):
                 self.flash = self.hue_kick = 1.0
                 self.beat_hue = (self.beat_hue + BEAT_HUE_KICK) % 360
 
@@ -308,6 +310,7 @@ class Args(argparse.Namespace):
     host: str = "192.168.1.2"
     port: int = 21324
     device: str | None = None
+    beats: bool = True
     beats_only: bool = False
     preview: bool = False
     dry_run: bool = False
@@ -318,11 +321,15 @@ def main() -> None:
     _ = parser.add_argument("--host", default=Args.host, help="IP of the strip (default: %(default)s)")
     _ = parser.add_argument("--port", type=int, default=Args.port, help="UDP port of the strip (default: %(default)s)")
     _ = parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
+    _ = parser.add_argument("--beats", action=argparse.BooleanOptionalAction,
+                            help="flash and nudge the hue on beats (default: on)")
     _ = parser.add_argument("--beats-only", action="store_true",
                             help="only flash on beats, ignoring the volume and frequency")
     _ = parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
     _ = parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
     args = parser.parse_args(namespace=Args())
+    if args.beats_only and not args.beats:
+        parser.error("--beats-only can't be used with --no-beats")
 
     # so that `kill` cleans up the same way Ctrl+C does
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -336,7 +343,7 @@ def main() -> None:
             sys.exit(f"Can't reach the strip at {args.host}: {error}")
 
     audio = SystemAudio(args.device)
-    analyzer = Analyzer(args.beats_only)
+    analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only)
     print("Listening, press Ctrl+C to stop")
     try:
         for chunk in audio.chunks():
