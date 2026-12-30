@@ -52,7 +52,7 @@ HOP = 800  # samples per update, 60 updates a second
 DT = HOP / RATE
 
 # ---- Things to play with ----
-FFT_SIZE = 4096  # bigger separates bass notes better, but makes the hue react slower
+FFT_SIZE = 16384  # bigger separates bass notes better, but makes the hue react slower
 LOUDNESS_WINDOW = 1024
 LOW_HZ, HIGH_HZ = 500, 4000  # these map to the two ends of the hue range
 HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
