@@ -16,6 +16,7 @@ Usage:
   python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
   python3 tools/music_sync.py --no-beats   ignore beats, only follow the volume and frequency
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
+  python3 tools/music_sync.py --speaker-latency 200   for speakers that play 200 ms late, like Bluetooth ones
 
 The strip goes back to its normal mode when the music stops or this script exits.
 """
@@ -68,6 +69,10 @@ BEAT_HUE_KICK = 40  # degrees the hue jumps on a beat, 0 turns it off
 BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
 BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
 BEAT_TIMEOUT = 3.0  # seconds without a beat before the volume gets that brightness back
+
+# How late the lights are, besides the analysis. That part is measured by reaction_time()
+CAPTURE_LATENCY = 0.010  # seconds, how much audio parec collects before giving it to us
+NETWORK_LATENCY = 0.007  # seconds, about half of what `ping` shows for the strip
 
 DRGBW = 3  # packet type, see include/LiveStream.h
 LIVE_TIMEOUT = 2  # seconds the strip waits for us before going back to its normal mode
@@ -194,6 +199,41 @@ class Analyzer:
         self.saturation += (saturation - self.saturation) * step
 
 
+def reaction_time(detect_beats: bool, beats_only: bool) -> float:
+    """How many seconds after a kick the brightness jumps, found by playing fake kicks to an Analyzer."""
+    count = 20
+    spacing = RATE // 2 + HOP // 16  # not a multiple of HOP, so the kicks land on different parts of a chunk
+    t = np.arange(spacing) / RATE
+    kick = 0.8 * np.sin(2 * np.pi * 60 * t) * np.exp(-t / 0.1)
+    song = np.tile(kick, count).astype(np.float32)
+
+    analyzer = Analyzer(detect_beats, beats_only)
+    values: list[float] = []
+    for end in range(HOP, len(song) + 1, HOP):
+        hsv = analyzer.update(song[end - HOP:end])
+        values.append(hsv[2] if hsv else 0.0)
+
+    delays: list[float] = []
+    for start in range(4 * spacing, len(song) - spacing, spacing):  # the beat detector needs the first few to settle
+        first = start // HOP  # the first update that has heard some of this kick
+        before = values[first - 1]
+        after = values[first:first + round(0.2 / DT)]
+        halfway = (before + max(after)) / 2
+        if max(after) - before > 0.1:
+            update = next(i for i, value in enumerate(after, first) if value >= halfway)
+            delays.append((update + 1) * DT - start / RATE)
+    return sum(delays) / len(delays) if delays else 0.0
+
+
+def delayed(chunks: Iterator[Chunk], seconds: float) -> Iterator[Chunk]:
+    """The same audio, but this many seconds later."""
+    waiting: Chunk = np.zeros(round(seconds * RATE), dtype=np.float32)
+    for chunk in chunks:
+        waiting = np.concatenate((waiting, chunk))
+        yield waiting[:len(chunk)]
+        waiting = waiting[len(chunk):]
+
+
 def to_rgbw(hue: float, saturation: float, value: float) -> RGBW:
     """Same conversion as SimpleColor in lib/Color, so colors match the ones picked in the app."""
     r, g, b = colorsys.hsv_to_rgb(hue, saturation, value)
@@ -314,6 +354,7 @@ class Args(argparse.Namespace):
     beats_only: bool = False
     preview: bool = False
     dry_run: bool = False
+    speaker_latency: float = 0.0
 
 
 def main() -> None:
@@ -327,12 +368,23 @@ def main() -> None:
                             help="only flash on beats, ignoring the volume and frequency")
     _ = parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
     _ = parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
+    _ = parser.add_argument("--speaker-latency", type=float, default=Args.speaker_latency, metavar="MS",
+                            help="how many ms late the speakers play, we subtract our own latency (default: %(default)g)")
     args = parser.parse_args(namespace=Args())
+    if not 0 <= args.speaker_latency <= 10_000:
+        parser.error("--speaker-latency must be between 0 and 10000 ms")
     if args.beats_only and not args.beats:
         parser.error("--beats-only can't be used with --no-beats")
 
     # so that `kill` cleans up the same way Ctrl+C does
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    delay = 0.0
+    if args.speaker_latency > 0:
+        own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only) + NETWORK_LATENCY
+        delay = max(args.speaker_latency / 1000 - own_latency, 0.0)
+        print(f"The lights are already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms "
+              + f"to match speakers that are {args.speaker_latency:.0f} ms late")
 
     strip = None
     if not args.dry_run:
@@ -346,7 +398,7 @@ def main() -> None:
     analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only)
     print("Listening, press Ctrl+C to stop")
     try:
-        for chunk in audio.chunks():
+        for chunk in delayed(audio.chunks(), delay):
             hsv = analyzer.update(chunk)
             if strip and hsv:
                 strip.show(to_rgbw(*hsv))
