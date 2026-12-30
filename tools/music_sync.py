@@ -68,6 +68,7 @@ BEAT_SENSITIVITY = 2.0  # lower catches softer beats, but also more false ones
 BEAT_MIN_GAP = 0.2  # seconds, so one kick isn't counted twice
 BEAT_FADE_TIME = 0.15  # seconds, how slowly the flash fades
 BEAT_HUE_KICK = 40  # degrees the hue jumps on a beat, 0 turns it off
+CYCLE_BEAT_HUE_KICK = 15  # same, but with --cycle-hue. Bigger jumps turn red into yellow, which looks white
 BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
 BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
 BEAT_TIMEOUT = 3.0  # seconds without a beat before the volume gets that brightness back
@@ -182,8 +183,14 @@ class Analyzer:
 
         base = self.volume * self.volume_limit
         value = base + (1 - base) * self.flash if BEAT_HEADROOM > 0 else base
-        hue = (self.position * HUE_RANGE + self.hue_offset + self.hue_kick * BEAT_HUE_KICK) % 360 / 360
-        return hue, self.saturation, value
+        saturation = self.saturation
+        hue_kick = BEAT_HUE_KICK
+        if self.cycle_hue:
+            # the flash also brightens the white LED, which washes out every color except blue
+            saturation += (1 - saturation) * self.flash
+            hue_kick = CYCLE_BEAT_HUE_KICK
+        hue = (self.position * HUE_RANGE + self.hue_offset + self.hue_kick * hue_kick) % 360 / 360
+        return hue, saturation, value
 
     def _update_color(self) -> None:
         spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
