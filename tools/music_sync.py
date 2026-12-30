@@ -52,7 +52,7 @@ DT = HOP / RATE
 # ---- Things to play with ----
 FFT_SIZE = 4096  # bigger separates bass notes better, but makes the hue react slower
 LOUDNESS_WINDOW = 1024
-LOW_HZ, HIGH_HZ = 60, 4000  # these map to the two ends of the hue range
+LOW_HZ, HIGH_HZ = 100, 4000  # these map to the two ends of the hue range
 HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
 HUE_SMOOTHING = 0.15  # seconds
 MIN_SATURATION = 0.50
