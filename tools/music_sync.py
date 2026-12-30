@@ -75,7 +75,7 @@ CAPTURE_LATENCY = 0.010  # seconds, how much audio parec collects before giving 
 NETWORK_LATENCY = 0.007  # seconds, about half of what `ping` shows for the strip
 
 DRGBW = 3  # packet type, see include/LiveStream.h
-LIVE_TIMEOUT = 2  # seconds the strip waits for us before going back to its normal mode
+LIVE_TIMEOUT = 1  # seconds the strip waits for us before going back to its normal mode
 MODE_OFF, MODE_NORMAL = -1, 0
 
 
