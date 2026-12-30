@@ -18,10 +18,10 @@ LedStrip::LedStrip(uint8_t redPin, uint8_t greenPin, uint8_t bluePin, uint8_t wh
     }
 #endif
 
-    this->redPin = SmoothPin(redPin);
-    this->greenPin = SmoothPin(greenPin);
-    this->bluePin = SmoothPin(bluePin);
-    this->whitePin = SmoothPin(whitePin);
+    this->redPin = SmoothPin(redPin, true);
+    this->greenPin = SmoothPin(greenPin, true);
+    this->bluePin = SmoothPin(bluePin, true);
+    this->whitePin = SmoothPin(whitePin, true);
 }
 
 void LedStrip::update() {
