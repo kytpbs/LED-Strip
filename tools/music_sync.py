@@ -15,6 +15,7 @@ Usage:
   python3 tools/music_sync.py --preview    also show the color in the terminal
   python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
   python3 tools/music_sync.py --no-beats   ignore beats, only follow the volume and frequency
+  python3 tools/music_sync.py --cycle-hue  slowly change which color each frequency has, so treble turns red, then green...
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
   python3 tools/music_sync.py --speaker-latency 200   for speakers that play 200 ms late, like Bluetooth ones
 
@@ -55,6 +56,7 @@ LOUDNESS_WINDOW = 1024
 LOW_HZ, HIGH_HZ = 100, 4000  # these map to the two ends of the hue range
 HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
 HUE_SMOOTHING = 0.15  # seconds
+HUE_CYCLE_TIME = 120.0  # seconds for the colors of all frequencies to go once around the color wheel, with --cycle-hue
 MIN_SATURATION = 0.50
 CONTRAST = 1.0  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
 FADE_TIME = 0.23  # seconds, how slowly the brightness falls after a beat
@@ -125,9 +127,10 @@ class BeatDetector:
 
 @final
 class Analyzer:
-    def __init__(self, detect_beats: bool = True, beats_only: bool = False) -> None:
+    def __init__(self, detect_beats: bool = True, beats_only: bool = False, cycle_hue: bool = False) -> None:
         self.detect_beats = detect_beats
         self.beats_only = beats_only
+        self.cycle_hue = cycle_hue
         self.beat_hue = 0.0  # degrees, only used by beats_only
         self.samples: FloatArray = np.zeros(FFT_SIZE)
         self.window = np.hanning(FFT_SIZE)
@@ -137,6 +140,7 @@ class Analyzer:
         self.weights = a_weighting(self.hz)
         self.peak_rms = SILENCE_RMS
         self.position = 0.0  # 0 is LOW_HZ, 1 is HIGH_HZ
+        self.hue_offset = 0.0  # degrees, only changes with cycle_hue
         self.saturation = 1.0
         self.volume = 0.0
         self.beats = BeatDetector()
@@ -154,6 +158,8 @@ class Analyzer:
         self.volume *= math.exp(-DT / FADE_TIME)
         self.flash *= math.exp(-DT / BEAT_FADE_TIME)
         self.hue_kick *= math.exp(-DT / BEAT_HUE_FADE_TIME)
+        if self.cycle_hue:
+            self.hue_offset = (self.hue_offset + 360 * DT / HUE_CYCLE_TIME) % 360
         if rms < SILENCE_RMS:
             self.silent_for += DT
             if self.silent_for >= SILENCE_HOLD:
@@ -176,7 +182,7 @@ class Analyzer:
 
         base = self.volume * self.volume_limit
         value = base + (1 - base) * self.flash if BEAT_HEADROOM > 0 else base
-        hue = (self.position * HUE_RANGE + self.hue_kick * BEAT_HUE_KICK) % 360 / 360
+        hue = (self.position * HUE_RANGE + self.hue_offset + self.hue_kick * BEAT_HUE_KICK) % 360 / 360
         return hue, self.saturation, value
 
     def _update_color(self) -> None:
@@ -352,6 +358,7 @@ class Args(argparse.Namespace):
     device: str | None = None
     beats: bool = True
     beats_only: bool = False
+    cycle_hue: bool = False
     preview: bool = False
     dry_run: bool = False
     speaker_latency: float = 0.0
@@ -366,6 +373,8 @@ def main() -> None:
                             help="flash and nudge the hue on beats (default: on)")
     _ = parser.add_argument("--beats-only", action="store_true",
                             help="only flash on beats, ignoring the volume and frequency")
+    _ = parser.add_argument("--cycle-hue", action="store_true",
+                            help=f"slowly rotate the color of every frequency, once every {HUE_CYCLE_TIME:g} seconds")
     _ = parser.add_argument("--preview", action="store_true", help="also show the color in the terminal")
     _ = parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
     _ = parser.add_argument("--speaker-latency", type=float, default=Args.speaker_latency, metavar="MS",
@@ -375,6 +384,8 @@ def main() -> None:
         parser.error("--speaker-latency must be between 0 and 10000 ms")
     if args.beats_only and not args.beats:
         parser.error("--beats-only can't be used with --no-beats")
+    if args.beats_only and args.cycle_hue:
+        parser.error("--cycle-hue can't be used with --beats-only, which already changes color on every beat")
 
     # so that `kill` cleans up the same way Ctrl+C does
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -395,7 +406,7 @@ def main() -> None:
             sys.exit(f"Can't reach the strip at {args.host}: {error}")
 
     audio = SystemAudio(args.device)
-    analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only)
+    analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue)
     print("Listening, press Ctrl+C to stop")
     try:
         for chunk in delayed(audio.chunks(), delay):
