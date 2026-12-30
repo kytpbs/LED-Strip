@@ -24,6 +24,7 @@ The strip goes back to its normal mode when the music stops or this script exits
 
 import argparse
 import colorsys
+import itertools
 import json
 import math
 import signal
@@ -73,7 +74,7 @@ BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
 BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
 BEAT_TIMEOUT = 3.0  # seconds without a beat before the volume gets that brightness back
 
-# How late the lights are, besides the analysis. That part is measured by reaction_time()
+# How late the lights are, besides the analysis. That part is measured by reaction_time() and hue_reaction_time()
 CAPTURE_LATENCY = 0.010  # seconds, how much audio parec collects before giving it to us
 NETWORK_LATENCY = 0.007  # seconds, about half of what `ping` shows for the strip
 
@@ -90,6 +91,10 @@ def a_weighting(hz: FloatArray) -> FloatArray:
         / ((f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194**2))
     )
     return weights
+
+
+def loudness(samples: FloatArray) -> float:
+    return math.sqrt(np.mean(samples[-LOUDNESS_WINDOW:] ** 2))
 
 
 @final
@@ -133,7 +138,8 @@ class Analyzer:
         self.beats_only = beats_only
         self.cycle_hue = cycle_hue
         self.beat_hue = 0.0  # degrees, only used by beats_only
-        self.samples: FloatArray = np.zeros(FFT_SIZE)
+        self.samples: FloatArray = np.zeros(BeatDetector.FFT_SIZE)  # for the brightness and beats
+        self.hue_samples: FloatArray = np.zeros(FFT_SIZE)
         self.window = np.hanning(FFT_SIZE)
         hz = np.fft.rfftfreq(FFT_SIZE, 1 / RATE)
         self.audible = (hz >= 40) & (hz <= 8000)
@@ -151,10 +157,16 @@ class Analyzer:
         self.silent_for = SILENCE_HOLD  # leave the strip alone until something plays
         self.loudest_hz = 0.0
 
-    def update(self, chunk: Chunk) -> HSV | None:
-        """Returns (hue, saturation, value), each 0-1, or None when nothing is playing."""
+    def update(self, chunk: Chunk, hue_chunk: Chunk) -> HSV | None:
+        """Returns (hue, saturation, value), each 0-1, or None when nothing is playing.
+
+        hue_chunk can be newer audio than chunk, because the hue takes longer to react.
+        """
         self.samples = np.concatenate((self.samples[len(chunk):], chunk))
-        rms = math.sqrt(np.mean(self.samples[-LOUDNESS_WINDOW:] ** 2))
+        self.hue_samples = np.concatenate((self.hue_samples[len(hue_chunk):], hue_chunk))
+        rms = loudness(self.samples)
+        if loudness(self.hue_samples) >= SILENCE_RMS:
+            self._update_color()
 
         self.volume *= math.exp(-DT / FADE_TIME)
         self.flash *= math.exp(-DT / BEAT_FADE_TIME)
@@ -169,7 +181,6 @@ class Analyzer:
             self.silent_for = 0.0
             self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
             self.volume = max(self.volume, math.pow(rms / self.peak_rms, CONTRAST))
-            self._update_color()
             if self.detect_beats and self.beats.update(self.samples / self.peak_rms):
                 self.flash = self.hue_kick = 1.0
                 self.beat_hue = (self.beat_hue + BEAT_HUE_KICK) % 360
@@ -193,7 +204,7 @@ class Analyzer:
         return hue, saturation, value
 
     def _update_color(self) -> None:
-        spectrum = np.abs(np.fft.rfft(self.samples * self.window))[self.audible] * self.weights
+        spectrum = np.abs(np.fft.rfft(self.hue_samples * self.window))[self.audible] * self.weights
         power = spectrum**2
         total = float(np.sum(power))
         if total <= 0:
@@ -223,7 +234,8 @@ def reaction_time(detect_beats: bool, beats_only: bool) -> float:
     analyzer = Analyzer(detect_beats, beats_only)
     values: list[float] = []
     for end in range(HOP, len(song) + 1, HOP):
-        hsv = analyzer.update(song[end - HOP:end])
+        chunk = song[end - HOP:end]
+        hsv = analyzer.update(chunk, chunk)
         values.append(hsv[2] if hsv else 0.0)
 
     delays: list[float] = []
@@ -236,6 +248,32 @@ def reaction_time(detect_beats: bool, beats_only: bool) -> float:
             update = next(i for i, value in enumerate(after, first) if value >= halfway)
             delays.append((update + 1) * DT - start / RATE)
     return sum(delays) / len(delays) if delays else 0.0
+
+
+def hue_reaction_time() -> float:
+    """How many seconds after the loudest frequency changes the hue is halfway there, found by playing it two notes."""
+    count = 6
+    spacing = 2 * RATE + HOP // 6  # long enough for the hue to settle, and not a multiple of HOP like above
+    t = np.arange(spacing) / RATE
+    low, high = (0.5 * np.sin(2 * np.pi * hz * t) for hz in (LOW_HZ * 1.2, HIGH_HZ / 1.2))
+    song = np.tile(np.concatenate((low, high)), count // 2).astype(np.float32)
+
+    analyzer = Analyzer(detect_beats=False)
+    positions: list[float] = []
+    for end in range(HOP, len(song) + 1, HOP):
+        chunk = song[end - HOP:end]
+        _ = analyzer.update(chunk, chunk)
+        positions.append(analyzer.position)
+
+    delays: list[float] = []
+    for start in range(spacing, len(song), spacing):
+        first = start // HOP  # the first update that has heard some of this note
+        before = positions[first - 1]
+        after = positions[first:first + spacing // HOP]
+        halfway = abs(after[-1] - before) / 2
+        update = next(i for i, position in enumerate(after, first) if abs(position - before) >= halfway)
+        delays.append((update + 1) * DT - start / RATE)
+    return sum(delays) / len(delays)
 
 
 def delayed(chunks: Iterator[Chunk], seconds: float) -> Iterator[Chunk]:
@@ -397,12 +435,18 @@ def main() -> None:
     # so that `kill` cleans up the same way Ctrl+C does
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
 
-    delay = 0.0
+    # The hue is slower than the brightness, so it gets its own shorter delay to have both match the speakers
+    delay = hue_delay = 0.0
     if args.speaker_latency > 0:
+        speaker_latency = args.speaker_latency / 1000
         own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only) + NETWORK_LATENCY
-        delay = max(args.speaker_latency / 1000 - own_latency, 0.0)
-        print(f"The lights are already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms "
-              + f"to match speakers that are {args.speaker_latency:.0f} ms late")
+        delay = max(speaker_latency - own_latency, 0.0)
+        print(f"Matching speakers that are {args.speaker_latency:.0f} ms late:")
+        print(f"  brightness is already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms")
+        if not args.beats_only:  # there the hue only changes on beats
+            own_latency = CAPTURE_LATENCY + hue_reaction_time() + NETWORK_LATENCY
+            hue_delay = max(speaker_latency - own_latency, 0.0)
+            print(f"  hue is already about {own_latency * 1000:.0f} ms late, adding {hue_delay * 1000:.0f} ms")
 
     strip = None
     if not args.dry_run:
@@ -416,8 +460,9 @@ def main() -> None:
     analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue)
     print("Listening, press Ctrl+C to stop")
     try:
-        for chunk in delayed(audio.chunks(), delay):
-            hsv = analyzer.update(chunk)
+        chunks, hue_chunks = itertools.tee(audio.chunks())
+        for chunk, hue_chunk in zip(delayed(chunks, delay), delayed(hue_chunks, hue_delay)):
+            hsv = analyzer.update(chunk, hue_chunk)
             if strip and hsv:
                 strip.show(to_rgbw(*hsv))
             if args.preview or args.dry_run:
