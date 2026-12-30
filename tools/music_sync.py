@@ -53,10 +53,10 @@ DT = HOP / RATE
 # ---- Things to play with ----
 FFT_SIZE = 4096  # bigger separates bass notes better, but makes the hue react slower
 LOUDNESS_WINDOW = 1024
-LOW_HZ, HIGH_HZ = 100, 4000  # these map to the two ends of the hue range
+LOW_HZ, HIGH_HZ = 500, 4000  # these map to the two ends of the hue range
 HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
 HUE_SMOOTHING = 0.15  # seconds
-HUE_CYCLE_TIME = 120.0  # seconds for the colors of all frequencies to go once around the color wheel, with --cycle-hue
+HUE_CYCLE_TIME = 60.0  # seconds for the colors of all frequencies to go once around the color wheel, with --cycle-hue
 MIN_SATURATION = 0.50
 CONTRAST = 1.0  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
 FADE_TIME = 0.23  # seconds, how slowly the brightness falls after a beat
