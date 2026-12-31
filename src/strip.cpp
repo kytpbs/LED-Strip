@@ -21,7 +21,7 @@ LedStrip::LedStrip(uint8_t redPin, uint8_t greenPin, uint8_t bluePin, uint8_t wh
     this->redPin = GammaSmoothPin(redPin, true);
     this->greenPin = GammaSmoothPin(greenPin, true);
     this->bluePin = GammaSmoothPin(bluePin, true);
-    this->whitePin = SmoothPin(whitePin);
+    this->whitePin = GammaSmoothPin(whitePin, true);
 }
 
 void LedStrip::update() {
