@@ -8,7 +8,8 @@
   brightness  how loud it is, scaled to the recent loudest part of the song
   hue         the loudest frequency, red (bass) to magenta (treble)
   saturation  how much that frequency stands out from the rest
-  beats       every kick flashes to full brightness and nudges the hue
+  beats       every beat flashes to full brightness and nudges the hue. It follows the tempo once it has found it,
+              which takes a few seconds, and until then it flashes on every kick
 
 Usage:
   python3 tools/music_sync.py              stream to the strip
@@ -78,7 +79,12 @@ BEAT_HUE_KICK = 40  # degrees the hue jumps on a beat, 0 turns it off
 CYCLE_BEAT_HUE_KICK = 15  # same, but with --cycle-hue. Bigger jumps turn red into yellow, which looks white
 BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
 BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
-BEAT_TIMEOUT = 3.0  # seconds without a beat before the volume gets that brightness back
+BEAT_TIMEOUT = 3.0  # seconds without a kick before the flashes stop and the volume gets that brightness back
+
+MIN_BPM, MAX_BPM = 75, 180  # songs outside of this get flashes at half or double their tempo
+USUAL_BPM = 120  # when a song could be either 80 or 160, the one closest to this wins
+TEMPO_MEMORY = 8.0  # seconds of music used to find the tempo. Longer is steadier, but slower to notice a new one
+TEMPO_LOCK_TIME = 1.5  # seconds the tempo has to stay the same before it's trusted
 
 # How late the lights are, besides the analysis. That part is measured by reaction_time() and hue_reaction_time()
 CAPTURE_LATENCY = 0.010  # seconds, how much audio parec collects before giving it to us
@@ -104,8 +110,102 @@ def loudness(samples: FloatArray) -> float:
 
 
 @final
+class TempoTracker:
+    """Finds the tempo and predicts when each beat lands, so extra hits between beats are ignored and quiet ones aren't.
+
+    The tempo is how far the song has to be shifted for its hits to line up with themselves. The beats are the evenly
+    spaced moments with the most hits on them, like in "Dynamic Programming Beat Tracking" by Ellis, but in real time.
+    """
+
+    HISTORY = round(TEMPO_MEMORY / DT)  # updates, like all the other times in here
+    FIRST_GUESS = round(2.0 / DT)
+    GUESS_EVERY = round(0.25 / DT)
+    MULTIPLES = ((1, 1.0), (2, 1.0), (3, 0.5), (4, 1.0))  # a real tempo also lines up after 2, 3 and 4 beats
+    MOMENTUM = 0.9  # how much the earlier beats count compared to a new hit
+    STEADINESS = 6.0  # higher allows less variation between beats
+
+    def __init__(self) -> None:
+        bpm = np.arange(MIN_BPM, MAX_BPM, 0.5)
+        self.periods: FloatArray = 60 / bpm / DT
+        self.usual: FloatArray = np.exp(-0.5 * (np.log2(bpm / USUAL_BPM) / 0.9) ** 2)
+        self.scores: FloatArray = np.zeros(len(bpm))
+        self.period = 60 / USUAL_BPM / DT
+        self.steady_period = self.period
+        self.steady_since = 0
+        self.hits: FloatArray = np.zeros(self.HISTORY)
+        self.beat_scores: FloatArray = np.zeros(self.HISTORY)  # how likely each update was a beat
+        self.now = 0
+        self.last_beat = 0
+        self.next_beat: int | None = None
+
+    @property
+    def bpm(self) -> float:
+        return 60 / (self.period * DT)
+
+    @property
+    def locked(self) -> bool:
+        return self.now >= self.FIRST_GUESS and self.now - self.steady_since >= TEMPO_LOCK_TIME / DT
+
+    def update(self, hit: float) -> bool:
+        """Takes how hard something was hit just now. Returns True on a beat."""
+        self.now += 1
+        self.hits = np.append(self.hits[1:], hit)
+        score = (1 - self.MOMENTUM) * hit + self.MOMENTUM * self._best_previous(self.beat_scores)
+        self.beat_scores = np.append(self.beat_scores[1:], score)
+        if self.now >= self.FIRST_GUESS and self.now % self.GUESS_EVERY == 0:
+            self._find_tempo()
+
+        beat = self.next_beat is not None and self.now >= self.next_beat
+        if beat:
+            self.last_beat = self.now
+            self.next_beat = None
+        # wait until halfway, to know as much as possible about the current beat
+        if self.next_beat is None and self.now >= self.last_beat + self.period / 2:
+            self.next_beat = self.now + self._time_to_next_beat()
+        return beat
+
+    def _best_previous(self, beat_scores: FloatArray) -> float:
+        """The score of the best beat to come before this update, which should be about one period ago."""
+        ago = np.arange(round(self.period / 2), round(self.period * 2) + 1)
+        closeness = np.exp(-0.5 * (self.STEADINESS * np.log(ago / self.period)) ** 2)
+        return float(np.max(closeness * beat_scores[len(beat_scores) - ago]))
+
+    def _time_to_next_beat(self) -> int:
+        count = round(self.period)
+        future = self.beat_scores
+        for _ in range(count):  # continue as if nothing else gets hit
+            future = np.append(future, self._best_previous(future))
+        ahead = np.arange(1, count + 1)
+        expected = np.exp(-0.5 * ((ahead - self.period / 2) / (self.period / 2)) ** 2)
+        return int(np.argmax(future[-count:] * expected)) + 1
+
+    def _find_tempo(self) -> None:
+        count = min(self.now, self.HISTORY)
+        hits = self.hits[-count:] - np.mean(self.hits[-count:])
+        spectrum = np.fft.rfft(hits, 2 * count)
+        similarity = np.fft.irfft(np.abs(spectrum) ** 2)[:count]  # to itself, for each shift
+        if similarity[0] <= 0:
+            return
+        shifts = np.arange(count)
+        overlap = np.maximum(count - shifts, count / 3)
+        similarity = np.convolve(similarity / similarity[0], (0.25, 0.5, 0.25), "same") * count / overlap
+
+        scores = np.zeros(len(self.periods))
+        for multiple, weight in self.MULTIPLES:
+            scores += weight * np.interp(self.periods * multiple, shifts, similarity, right=0)
+        self.scores = 0.8 * self.scores + 0.2 * np.maximum(scores, 0) * self.usual
+        self.period = self.periods.item(int(np.argmax(self.scores)))
+        if abs(self.period / self.steady_period - 1) > 0.04:
+            self.steady_period = self.period
+            self.steady_since = self.now
+
+
+@final
 class BeatDetector:
-    """Finds kicks by looking for sudden rises in the bass, compared to the last 1.5 seconds."""
+    """Finds kicks by looking for sudden rises in the bass, compared to the last 1.5 seconds.
+
+    Once the tempo is known, the beats come from that instead, for as long as there are kicks.
+    """
 
     FFT_SIZE = 2048
     MIN_RISE = 0.02  # ignores tiny wobbles when the bass is steady
@@ -115,26 +215,47 @@ class BeatDetector:
         self.window = np.hanning(self.FFT_SIZE) * 4 / self.FFT_SIZE
         hz = np.fft.rfftfreq(self.FFT_SIZE, 1 / RATE)
         self.bass = (hz >= 30) & (hz <= 150)
+        self.audible = (hz >= 30) & (hz <= 8000)
         self.previous: FloatArray | None = None
         self.rises: deque[float] = deque(maxlen=self.HISTORY)
+        self.usual_bass_rise = self.usual_rise = 1e-3
+        self.since_kick = math.inf
         self.since_beat = math.inf
+        self.tempo = TempoTracker()
 
     def update(self, samples: FloatArray) -> bool:
         """Takes the newest samples, already scaled to a steady volume. Returns True on a beat."""
+        self.since_kick += DT
         self.since_beat += DT
         # log, because a kick should count the same on top of loud and quiet bass
-        bass = np.log1p(10 * np.abs(np.fft.rfft(samples[-self.FFT_SIZE:] * self.window))[self.bass])
-        rise = 0.0 if self.previous is None else float(np.mean(np.maximum(bass - self.previous, 0)))
-        self.previous = bass
+        spectrum = np.log1p(10 * np.abs(np.fft.rfft(samples[-self.FFT_SIZE:] * self.window)))
+        rises = np.zeros(len(spectrum)) if self.previous is None else np.maximum(spectrum - self.previous, 0)
+        self.previous = spectrum
+        bass_rise = float(np.mean(rises[self.bass]))
+        kick = self._is_kick(bass_rise)
 
-        beat = False
-        if len(self.rises) >= self.HISTORY // 3:
-            threshold = float(np.mean(self.rises) + BEAT_SENSITIVITY * np.std(self.rises))
-            beat = rise > max(threshold, self.MIN_RISE) and self.since_beat >= BEAT_MIN_GAP
-        self.rises.append(rise)
+        # the tempo also uses snares, hi-hats and so on, compared to how strong they usually are in this song
+        rise = float(np.mean(rises[self.audible]))
+        self.usual_bass_rise += (bass_rise - self.usual_bass_rise) * 0.01
+        self.usual_rise += (rise - self.usual_rise) * 0.01
+        hit = bass_rise / (self.usual_bass_rise + 1e-3) + rise / (self.usual_rise + 1e-4)
+        on_tempo = self.tempo.update(min(hit, 12.0))
+
+        beat = on_tempo and self.since_kick < BEAT_TIMEOUT if self.tempo.locked else kick
+        beat = beat and self.since_beat >= BEAT_MIN_GAP
         if beat:
             self.since_beat = 0.0
         return beat
+
+    def _is_kick(self, rise: float) -> bool:
+        kick = False
+        if len(self.rises) >= self.HISTORY // 3:
+            threshold = float(np.mean(self.rises) + BEAT_SENSITIVITY * np.std(self.rises))
+            kick = rise > max(threshold, self.MIN_RISE) and self.since_kick >= BEAT_MIN_GAP
+        self.rises.append(rise)
+        if kick:
+            self.since_kick = 0.0
+        return kick
 
 
 @final
@@ -203,7 +324,7 @@ class Analyzer:
             return self.beat_hue / 360, 1.0, self.flash
 
         # songs without a clear beat get the full brightness range for the volume
-        limit = 1 - BEAT_HEADROOM if self.beats.since_beat < BEAT_TIMEOUT else 1.0
+        limit = 1 - BEAT_HEADROOM if self.beats.since_kick < BEAT_TIMEOUT else 1.0
         self.volume_limit += (limit - self.volume_limit) * (1 - math.exp(-DT / 0.5))
 
         base = self.volume * self.volume_limit
@@ -485,7 +606,9 @@ def print_preview(hsv: HSV | None, analyzer: Analyzer) -> None:
     else:
         r, g, b = (round(c * 255) for c in colorsys.hsv_to_rgb(*hsv))
         bar = " " * round(hsv[2] * 40)
-        text = (f"{analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
+        tempo = analyzer.beats.tempo
+        bpm = f"{tempo.bpm:3.0f}" if tempo.locked else "  ?"
+        text = (f"{bpm} BPM  {analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
                 f"val {hsv[2] * 100:3.0f}  "
                 f"{'BEAT' if analyzer.flash > 0.5 else '    '}  \033[48;2;{r};{g};{b}m{bar}\033[0m")
     print(f"\r\033[K{text}", end="", flush=True)
