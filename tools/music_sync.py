@@ -18,11 +18,14 @@ Usage:
   python3 tools/music_sync.py --cycle-hue  slowly change which color each frequency has, so treble turns red, then green...
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
   python3 tools/music_sync.py --speaker-latency 200   for speakers that play 200 ms late, like Bluetooth ones
+  python3 tools/music_sync.py --speaker-latency 390 --auto-scale-fft   also use that time to find the hue more precisely
 
 The strip goes back to its normal mode when the music stops or this script exits.
+If the Spotify app is playing on this computer, it also adapts right away to new songs and reacts faster to a pause.
 """
 
 import argparse
+import bisect
 import colorsys
 import itertools
 import json
@@ -53,17 +56,20 @@ DT = HOP / RATE
 
 # ---- Things to play with ----
 FFT_SIZE = 16384  # bigger separates bass notes better, but makes the hue react slower
+AUTO_FFT_SIZES = range(4096, 65536 + 1, 1024)  # what --auto-scale-fft picks from. Bigger blends too many notes together
 LOUDNESS_WINDOW = 1024
 LOW_HZ, HIGH_HZ = 500, 4000  # these map to the two ends of the hue range
 HUE_RANGE = 300  # degrees, 0 is red and 300 is magenta. 360 makes both ends red, which looks more random
 HUE_SMOOTHING = 0.15  # seconds
-HUE_CYCLE_TIME = 60.0  # seconds for the colors of all frequencies to go once around the color wheel, with --cycle-hue
+HUE_CYCLE_TIME = 180.0  # seconds for the colors of all frequencies to go once around the color wheel, with --cycle-hue
 MIN_SATURATION = 0.50
 CONTRAST = 1.0  # higher makes quiet parts darker and beats stand out more. The strip adds its own gamma of 2.2
 FADE_TIME = 0.23  # seconds, how slowly the brightness falls after a beat
 GAIN_MEMORY = 10.0  # seconds, how slowly it adapts when the music gets quieter
 SILENCE_RMS = 3e-4
 SILENCE_HOLD = 2.0  # seconds of silence before giving the strip back
+PAUSE_HOLD = 0.3  # same, but when Spotify says it was paused. Long enough for the light to fade first
+NEW_SONG_GAIN = 0.3  # how much of the last song's loudness is remembered. 0 makes even the quietest intro bright
 
 BEAT_SENSITIVITY = 2.0  # lower catches softer beats, but also more false ones
 BEAT_MIN_GAP = 0.2  # seconds, so one kick isn't counted twice
@@ -133,15 +139,17 @@ class BeatDetector:
 
 @final
 class Analyzer:
-    def __init__(self, detect_beats: bool = True, beats_only: bool = False, cycle_hue: bool = False) -> None:
+    def __init__(self, detect_beats: bool = True, beats_only: bool = False, cycle_hue: bool = False,
+                 fft_size: int = FFT_SIZE) -> None:
         self.detect_beats = detect_beats
         self.beats_only = beats_only
         self.cycle_hue = cycle_hue
         self.beat_hue = 0.0  # degrees, only used by beats_only
         self.samples: FloatArray = np.zeros(BeatDetector.FFT_SIZE)  # for the brightness and beats
-        self.hue_samples: FloatArray = np.zeros(FFT_SIZE)
-        self.window = np.hanning(FFT_SIZE)
-        hz = np.fft.rfftfreq(FFT_SIZE, 1 / RATE)
+        self.hue_samples: FloatArray = np.zeros(fft_size)
+        self.window = np.hanning(fft_size)
+        hz = np.fft.rfftfreq(fft_size, 1 / RATE)
+        self.peak_bins = max(round(6 * fft_size / RATE), 2)  # 6 Hz, so the saturation doesn't depend on fft_size
         self.audible = (hz >= 40) & (hz <= 8000)
         self.hz = hz[self.audible]
         self.weights = a_weighting(self.hz)
@@ -157,7 +165,12 @@ class Analyzer:
         self.silent_for = SILENCE_HOLD  # leave the strip alone until something plays
         self.loudest_hz = 0.0
 
-    def update(self, chunk: Chunk, hue_chunk: Chunk) -> HSV | None:
+    def new_song(self) -> None:
+        """Forgets how loud the last song was and what its beats looked like."""
+        self.peak_rms = max(self.peak_rms * NEW_SONG_GAIN, SILENCE_RMS)
+        self.beats = BeatDetector()
+
+    def update(self, chunk: Chunk, hue_chunk: Chunk, silence_hold: float = SILENCE_HOLD) -> HSV | None:
         """Returns (hue, saturation, value), each 0-1, or None when nothing is playing.
 
         hue_chunk can be newer audio than chunk, because the hue takes longer to react.
@@ -175,7 +188,8 @@ class Analyzer:
             self.hue_offset = (self.hue_offset + 360 * DT / HUE_CYCLE_TIME) % 360
         if rms < SILENCE_RMS:
             self.silent_for += DT
-            if self.silent_for >= SILENCE_HOLD:
+            if self.silent_for >= silence_hold:
+                self.silent_for = max(self.silent_for, SILENCE_HOLD)  # stay silent if silence_hold goes back up
                 return None
         else:
             self.silent_for = 0.0
@@ -214,8 +228,8 @@ class Analyzer:
 
         position = math.log(self.loudest_hz / LOW_HZ) / math.log(HIGH_HZ / LOW_HZ)
         position = min(max(position, 0.0), 1.0)
-        # a pure tone has nearly all of its power within 2 bins of the peak
-        share = float(np.sum(power[max(peak - 2, 0):peak + 3])) / total
+        # a pure tone has nearly all of its power this close to the peak
+        share = float(np.sum(power[max(peak - self.peak_bins, 0):peak + self.peak_bins + 1])) / total
         saturation = MIN_SATURATION + (1 - MIN_SATURATION) * min(share * 2, 1.0)
 
         step = 1 - math.exp(-DT / HUE_SMOOTHING)
@@ -250,7 +264,7 @@ def reaction_time(detect_beats: bool, beats_only: bool) -> float:
     return sum(delays) / len(delays) if delays else 0.0
 
 
-def hue_reaction_time() -> float:
+def hue_reaction_time(fft_size: int = FFT_SIZE) -> float:
     """How many seconds after the loudest frequency changes the hue is halfway there, found by playing it two notes."""
     count = 6
     spacing = 2 * RATE + HOP // 6  # long enough for the hue to settle, and not a multiple of HOP like above
@@ -258,7 +272,7 @@ def hue_reaction_time() -> float:
     low, high = (0.5 * np.sin(2 * np.pi * hz * t) for hz in (LOW_HZ * 1.2, HIGH_HZ / 1.2))
     song = np.tile(np.concatenate((low, high)), count // 2).astype(np.float32)
 
-    analyzer = Analyzer(detect_beats=False)
+    analyzer = Analyzer(detect_beats=False, fft_size=fft_size)
     positions: list[float] = []
     for end in range(HOP, len(song) + 1, HOP):
         chunk = song[end - HOP:end]
@@ -274,6 +288,12 @@ def hue_reaction_time() -> float:
         update = next(i for i, position in enumerate(after, first) if abs(position - before) >= halfway)
         delays.append((update + 1) * DT - start / RATE)
     return sum(delays) / len(delays)
+
+
+def biggest_fft_size(max_reaction_time: float) -> int:
+    """The biggest size whose hue still reacts within this many seconds, or the smallest one if none do."""
+    fitting = bisect.bisect_right(AUTO_FFT_SIZES, max_reaction_time, key=hue_reaction_time)
+    return AUTO_FFT_SIZES[max(fitting - 1, 0)]
 
 
 def delayed(chunks: Iterator[Chunk], seconds: float) -> Iterator[Chunk]:
@@ -336,6 +356,79 @@ class SystemAudio:
 
 
 @final
+class Spotify:
+    """Knows when the Spotify app on this computer changes songs or pauses. Does nothing while it isn't running."""
+
+    NAME = "org.mpris.MediaPlayer2.spotify"
+    PATH = "/org/mpris/MediaPlayer2"
+
+    def __init__(self) -> None:
+        self.playing = False
+        self.track: str | None = None
+        self.paused_at = -math.inf
+        self.track_changed_at = -math.inf
+        self.last_new_song = -math.inf
+        self.process: subprocess.Popen[bytes] | None = None
+        self.closed = False
+        threading.Thread(target=self._follow, daemon=True).start()
+
+    def new_song(self, delay: float) -> bool:
+        """True once per song change, when audio that is delayed by this many seconds gets to it."""
+        changed_at = self.track_changed_at
+        if changed_at == self.last_new_song or time.monotonic() < changed_at + delay:
+            return False
+        self.last_new_song = changed_at
+        return True
+
+    def just_paused(self, delay: float) -> bool:
+        """Only true for a moment, because later silence can come from something else that is playing."""
+        return not self.playing and time.monotonic() < self.paused_at + delay + SILENCE_HOLD
+
+    def _follow(self) -> None:
+        while not self.closed:
+            try:
+                self.process = subprocess.Popen(
+                    ["gdbus", "monitor", "--session", "--dest", self.NAME, "--object-path", self.PATH],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+                stdout: IO[bytes] | None = self.process.stdout
+                assert stdout is not None  # always there with stdout=PIPE
+                for _ in stdout:  # it prints a line when anything changes, and when Spotify opens or closes
+                    self._refresh()
+                _ = self.process.wait()
+            except FileNotFoundError as error:
+                print(f"Can't follow Spotify, {error.filename} is not installed", file=sys.stderr)
+                return
+            time.sleep(1)
+
+    def _refresh(self) -> None:
+        result = subprocess.run(
+            ["busctl", "--user", "--auto-start=no", "--json=short", "get-property", self.NAME, self.PATH,
+             "org.mpris.MediaPlayer2.Player", "PlaybackStatus", "Metadata"],
+            capture_output=True, text=True,
+        )
+        now = time.monotonic()
+        playing, track = False, None
+        if result.returncode == 0:
+            status, metadata = (json.loads(line)["data"] for line in result.stdout.splitlines())
+            playing = status == "Playing"
+            track = metadata.get("mpris:trackid", {}).get("data")
+
+        if self.playing and not playing:
+            self.paused_at = now
+        self.playing = playing
+        if track and track != self.track:
+            if self.track:  # the first one was already playing before us
+                self.track_changed_at = now
+            self.track = track
+
+    def close(self) -> None:
+        self.closed = True
+        if self.process:
+            self.process.terminate()
+
+
+@final
 class Strip:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -373,8 +466,12 @@ class Strip:
         except OSError:
             pass  # WiFi hiccup, the next color is only 17 ms away
 
-    def release(self) -> None:
+    def stop_live(self) -> None:
+        """Back to the normal mode right away, instead of after LIVE_TIMEOUT."""
         self.show((0, 0, 0, 0), timeout=0)
+
+    def release(self) -> None:
+        self.stop_live()
         if self.turned_on_by_us:
             try:
                 _ = self._api("mode", MODE_OFF)
@@ -407,6 +504,7 @@ class Args(argparse.Namespace):
     preview: bool = False
     dry_run: bool = False
     speaker_latency: float = 0.0
+    auto_scale_fft: bool = False
 
 
 def main() -> None:
@@ -424,6 +522,9 @@ def main() -> None:
     _ = parser.add_argument("--dry-run", action="store_true", help="only show the color in the terminal")
     _ = parser.add_argument("--speaker-latency", type=float, default=Args.speaker_latency, metavar="MS",
                             help="how many ms late the speakers play, we subtract our own latency (default: %(default)g)")
+    _ = parser.add_argument("--auto-scale-fft", action="store_true",
+                            help="use the biggest FFT whose hue is still on time for --speaker-latency, "
+                            + "or a smaller one if the normal size is too slow")
     args = parser.parse_args(namespace=Args())
     if not 0 <= args.speaker_latency <= 10_000:
         parser.error("--speaker-latency must be between 0 and 10000 ms")
@@ -431,12 +532,17 @@ def main() -> None:
         parser.error("--beats-only can't be used with --no-beats")
     if args.beats_only and args.cycle_hue:
         parser.error("--cycle-hue can't be used with --beats-only, which already changes color on every beat")
+    if args.auto_scale_fft and args.speaker_latency == 0:
+        parser.error("--auto-scale-fft needs --speaker-latency, that's the time it can use")
+    if args.auto_scale_fft and args.beats_only:
+        parser.error("--auto-scale-fft can't be used with --beats-only, which ignores the frequency")
 
     # so that `kill` cleans up the same way Ctrl+C does
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     # The hue is slower than the brightness, so it gets its own shorter delay to have both match the speakers
     delay = hue_delay = 0.0
+    fft_size = FFT_SIZE
     if args.speaker_latency > 0:
         speaker_latency = args.speaker_latency / 1000
         own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only) + NETWORK_LATENCY
@@ -444,7 +550,10 @@ def main() -> None:
         print(f"Matching speakers that are {args.speaker_latency:.0f} ms late:")
         print(f"  brightness is already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms")
         if not args.beats_only:  # there the hue only changes on beats
-            own_latency = CAPTURE_LATENCY + hue_reaction_time() + NETWORK_LATENCY
+            if args.auto_scale_fft:
+                fft_size = biggest_fft_size(speaker_latency - CAPTURE_LATENCY - NETWORK_LATENCY)
+                print(f"  FFT size is {fft_size}, normally {FFT_SIZE}")
+            own_latency = CAPTURE_LATENCY + hue_reaction_time(fft_size) + NETWORK_LATENCY
             hue_delay = max(speaker_latency - own_latency, 0.0)
             print(f"  hue is already about {own_latency * 1000:.0f} ms late, adding {hue_delay * 1000:.0f} ms")
 
@@ -457,20 +566,29 @@ def main() -> None:
             sys.exit(f"Can't reach the strip at {args.host}: {error}")
 
     audio = SystemAudio(args.device)
-    analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue)
+    spotify = Spotify()
+    analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue,
+                        fft_size=fft_size)
+    live = False
     print("Listening, press Ctrl+C to stop")
     try:
         chunks, hue_chunks = itertools.tee(audio.chunks())
         for chunk, hue_chunk in zip(delayed(chunks, delay), delayed(hue_chunks, hue_delay)):
-            hsv = analyzer.update(chunk, hue_chunk)
+            if spotify.new_song(delay):
+                analyzer.new_song()
+            hsv = analyzer.update(chunk, hue_chunk, PAUSE_HOLD if spotify.just_paused(delay) else SILENCE_HOLD)
             if strip and hsv:
                 strip.show(to_rgbw(*hsv))
+            elif strip and live:
+                strip.stop_live()
+            live = hsv is not None
             if args.preview or args.dry_run:
                 print_preview(hsv, analyzer)
     except KeyboardInterrupt:
         print()
     finally:
         audio.close()
+        spotify.close()
         if strip:
             strip.release()
 
