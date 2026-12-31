@@ -27,6 +27,7 @@ The strip goes back to its normal mode when the music stops or this script exits
 """
 
 import argparse
+import itertools
 import os
 import queue
 import signal
@@ -39,7 +40,7 @@ import numpy as np
 import sounddevice as sd
 
 from music_sync import (CAPTURE_LATENCY, HOP, HUE_CYCLE_TIME, NETWORK_LATENCY, RATE, Analyzer, Args, Chunk, Strip,
-                        delayed, print_preview, reaction_time, to_rgbw)
+                        delayed, hue_reaction_time, print_preview, reaction_time, to_rgbw)
 
 # B1 is called "Voicemeeter Out B1" in newer versions and "VoiceMeeter Output" in older ones
 DEFAULT_DEVICES = ("voicemeeter out b1", "voicemeeter output")
@@ -152,12 +153,18 @@ def main() -> None:
         _ = signal.signal(signal.SIGBREAK, signal.default_int_handler)
         _ = os.system("")  # makes the old Windows console understand the colors of --preview
 
-    delay = 0.0
+    # The hue is slower than the brightness, so it gets its own shorter delay to have both match the speakers
+    delay = hue_delay = 0.0
     if args.speaker_latency > 0:
+        speaker_latency = args.speaker_latency / 1000
         own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only) + NETWORK_LATENCY
-        delay = max(args.speaker_latency / 1000 - own_latency, 0.0)
-        print(f"The lights are already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms "
-              + f"to match speakers that are {args.speaker_latency:.0f} ms late")
+        delay = max(speaker_latency - own_latency, 0.0)
+        print(f"Matching speakers that are {args.speaker_latency:.0f} ms late:")
+        print(f"  brightness is already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms")
+        if not args.beats_only:  # there the hue only changes on beats
+            own_latency = CAPTURE_LATENCY + hue_reaction_time() + NETWORK_LATENCY
+            hue_delay = max(speaker_latency - own_latency, 0.0)
+            print(f"  hue is already about {own_latency * 1000:.0f} ms late, adding {hue_delay * 1000:.0f} ms")
 
     audio = VoicemeeterAudio(args.device)  # before the strip, so a missing device doesn't leave it turned on
     strip = None
@@ -171,8 +178,9 @@ def main() -> None:
     analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue)
     print("Listening, press Ctrl+C to stop")
     try:
-        for chunk in delayed(audio.chunks(), delay):
-            hsv = analyzer.update(chunk)
+        chunks, hue_chunks = itertools.tee(audio.chunks())
+        for chunk, hue_chunk in zip(delayed(chunks, delay), delayed(hue_chunks, hue_delay)):
+            hsv = analyzer.update(chunk, hue_chunk)
             if strip and hsv:
                 strip.show(to_rgbw(*hsv))
             if args.preview or args.dry_run:
