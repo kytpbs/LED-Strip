@@ -8,14 +8,15 @@
   brightness  how loud it is, scaled to the recent loudest part of the song
   hue         the loudest frequency, red (bass) to magenta (treble)
   saturation  how much that frequency stands out from the rest
-  beats       every beat flashes to full brightness and nudges the hue. It follows the tempo once it has found it,
-              which takes a few seconds, and until then it flashes on every kick
+  beats       every kick flashes to full brightness and nudges the hue. With speakers that are late enough, it listens
+              ahead to tell kicks and bass notes apart
 
 Usage:
   python3 tools/music_sync.py              stream to the strip
   python3 tools/music_sync.py --preview    also show the color in the terminal
   python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
-  python3 tools/music_sync.py --no-tempo   flash on every kick, instead of following the tempo
+  python3 tools/music_sync.py --speaker-latency 300 --no-look-ahead   find kicks without listening ahead
+  python3 tools/music_sync.py --tempo      flash evenly on the song's tempo, instead of on every kick
   python3 tools/music_sync.py --no-beats   ignore beats, only follow the volume and frequency
   python3 tools/music_sync.py --cycle-hue  slowly change which color each frequency has, so treble turns red, then green...
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
@@ -82,6 +83,15 @@ BEAT_HUE_FADE_TIME = 0.25  # seconds, how slowly the hue drifts back
 BEAT_HEADROOM = 0.35  # how much brightness is kept for beats, 0 turns the flash off
 BEAT_TIMEOUT = 3.0  # seconds without a kick before the flashes stop and the volume gets that brightness back
 
+# Only used when --speaker-latency leaves enough time for it
+LOOK_AHEAD = 0.2  # seconds of audio after a hit that are used to decide if it was a kick
+KICK_STRENGTH = 0.55  # how strong a kick has to be compared to the strong ones around it. Lower catches softer kicks
+KICK_RING_PENALTY = 0.6  # how much weaker a hit counts when it keeps ringing, like bass notes do
+KICK_CLICK_BONUS = 0.6  # how much of the strength depends on also hearing the click of the drum
+KICK_MIN_GAP = 0.1  # seconds, shorter than BEAT_MIN_GAP because looking ahead is less easily fooled
+KICK_MEMORY = 4.0  # seconds of earlier hits to compare with
+
+# Only used with --tempo
 MIN_BPM, MAX_BPM = 75, 180  # songs outside of this get flashes at half or double their tempo
 USUAL_BPM = 120  # when a song could be either 80 or 160, the one closest to this wins
 TEMPO_MEMORY = 8.0  # seconds of music used to find the tempo. Longer is steadier, but slower to notice a new one
@@ -261,9 +271,84 @@ class BeatDetector:
 
 
 @final
+class LookAheadBeatDetector:
+    """Finds kicks LOOK_AHEAD seconds after they happen, because by then it's clear what they were.
+
+    A kick is the strongest hit around, starts with a click and dies out quickly. A bass note keeps ringing.
+    """
+
+    FFT_SIZE = 2048
+    MIN_RISE = 0.02
+    AHEAD = round(LOOK_AHEAD / DT)  # updates, like the ones below
+    MIN_GAP = round(KICK_MIN_GAP / DT)
+    MEMORY = round(KICK_MEMORY / DT)
+
+    def __init__(self) -> None:
+        self.samples: FloatArray = np.zeros(self.FFT_SIZE)
+        self.window = np.hanning(self.FFT_SIZE) * 4 / self.FFT_SIZE
+        hz = np.fft.rfftfreq(self.FFT_SIZE, 1 / RATE)
+        self.bass = (hz >= 30) & (hz <= 130)
+        self.click = (hz >= 1500) & (hz <= 8000)
+        self.previous: FloatArray | None = None
+        self.peak_rms = SILENCE_RMS
+        # the newest update is last, and the one being judged is AHEAD before it
+        self.bass_rises: FloatArray = np.zeros(self.MEMORY + self.AHEAD + 1)
+        self.click_rises: FloatArray = np.zeros(self.MEMORY + self.AHEAD + 1)
+        self.bass_levels: FloatArray = np.zeros(self.MEMORY + self.AHEAD + 1)
+        self.strengths: deque[tuple[float, float]] = deque()  # (seconds, strength) of the hits so far
+        self.seconds = 0.0
+        self.since_kick = math.inf
+
+    def new_song(self) -> None:
+        self.peak_rms = max(self.peak_rms * NEW_SONG_GAIN, SILENCE_RMS)
+        self.strengths.clear()
+        self.since_kick = math.inf
+
+    def update(self, chunk: Chunk) -> bool:
+        """Returns True if there was a kick LOOK_AHEAD seconds before the end of this chunk."""
+        self.seconds += DT
+        self.since_kick += DT
+        self.samples = np.concatenate((self.samples[len(chunk):], chunk))
+        self.peak_rms = max(loudness(self.samples), self.peak_rms * math.exp(-DT / GAIN_MEMORY), SILENCE_RMS)
+
+        levels = np.abs(np.fft.rfft(self.samples / self.peak_rms * self.window))
+        spectrum = np.log1p(10 * levels)
+        rises = np.zeros(len(spectrum)) if self.previous is None else np.maximum(spectrum - self.previous, 0)
+        self.previous = spectrum
+        self.bass_rises = np.append(self.bass_rises[1:], np.mean(rises[self.bass]))
+        self.click_rises = np.append(self.click_rises[1:], np.mean(rises[self.click]))
+        self.bass_levels = np.append(self.bass_levels[1:], np.linalg.norm(levels[self.bass]))
+
+        strength = self._hit_strength()
+        if strength is None:
+            return False
+        while self.strengths and self.strengths[0][0] < self.seconds - KICK_MEMORY:
+            _ = self.strengths.popleft()
+        self.strengths.append((self.seconds, strength))
+        strong = float(np.percentile([strength for _, strength in self.strengths], 85))
+        kick = len(self.strengths) >= 3 and strength >= KICK_STRENGTH * strong and self.since_kick >= KICK_MIN_GAP
+        if kick:
+            self.since_kick = 0.0
+        return kick
+
+    def _hit_strength(self) -> float | None:
+        """How much the update being judged is like a kick, or None if nothing was hit then."""
+        hit = self.MEMORY  # its index
+        rise = float(self.bass_rises[hit])
+        if rise <= self.MIN_RISE or rise < np.max(self.bass_rises[hit - self.MIN_GAP:hit + self.MIN_GAP + 1]):
+            return None
+        strength = float(np.sum(self.bass_rises[hit - 1:hit + 2]))
+        ringing = float(self.bass_levels[-1] / (np.max(self.bass_levels[hit:hit + 5]) + 1e-9))
+        click = float(np.max(self.click_rises[hit - 1:hit + 2]) / (np.percentile(self.click_rises, 95) + 1e-6))
+        strength *= 1 - KICK_RING_PENALTY * min(ringing, 1.0)
+        strength *= 1 - KICK_CLICK_BONUS + KICK_CLICK_BONUS * min(click, 1.0)
+        return strength
+
+
+@final
 class Analyzer:
     def __init__(self, detect_beats: bool = True, beats_only: bool = False, cycle_hue: bool = False,
-                 fft_size: int = FFT_SIZE, follow_tempo: bool = True) -> None:
+                 fft_size: int = FFT_SIZE, follow_tempo: bool = False, look_ahead: bool = False) -> None:
         self.detect_beats = detect_beats
         self.beats_only = beats_only
         self.cycle_hue = cycle_hue
@@ -282,6 +367,7 @@ class Analyzer:
         self.saturation = 1.0
         self.volume = 0.0
         self.beats = BeatDetector(follow_tempo)
+        self.kicks = LookAheadBeatDetector() if look_ahead else None  # replaces self.beats
         self.flash = 0.0  # 1 right on a beat, then fades to 0
         self.hue_kick = 0.0  # same, but for the hue
         self.volume_limit = 1.0
@@ -292,12 +378,17 @@ class Analyzer:
         """Forgets how loud the last song was and what its beats looked like."""
         self.peak_rms = max(self.peak_rms * NEW_SONG_GAIN, SILENCE_RMS)
         self.beats = BeatDetector(self.beats.follow_tempo)
+        if self.kicks:
+            self.kicks.new_song()
 
-    def update(self, chunk: Chunk, hue_chunk: Chunk, silence_hold: float = SILENCE_HOLD) -> HSV | None:
+    def update(self, chunk: Chunk, hue_chunk: Chunk, kick_chunk: Chunk | None = None,
+               silence_hold: float = SILENCE_HOLD) -> HSV | None:
         """Returns (hue, saturation, value), each 0-1, or None when nothing is playing.
 
-        hue_chunk can be newer audio than chunk, because the hue takes longer to react.
+        hue_chunk can be newer audio than chunk, because the hue takes longer to react. Same for kick_chunk, which is
+        only used with look_ahead.
         """
+        kick = self.kicks is not None and self.kicks.update(chunk if kick_chunk is None else kick_chunk)
         self.samples = np.concatenate((self.samples[len(chunk):], chunk))
         self.hue_samples = np.concatenate((self.hue_samples[len(hue_chunk):], hue_chunk))
         rms = loudness(self.samples)
@@ -318,7 +409,7 @@ class Analyzer:
             self.silent_for = 0.0
             self.peak_rms = max(rms, self.peak_rms * math.exp(-DT / GAIN_MEMORY))
             self.volume = max(self.volume, math.pow(rms / self.peak_rms, CONTRAST))
-            if self.detect_beats and self.beats.update(self.samples / self.peak_rms):
+            if self.detect_beats and (kick if self.kicks else self.beats.update(self.samples / self.peak_rms)):
                 self.flash = self.hue_kick = 1.0
                 self.beat_hue = (self.beat_hue + BEAT_HUE_KICK) % 360
 
@@ -326,7 +417,7 @@ class Analyzer:
             return self.beat_hue / 360, 1.0, self.flash
 
         # songs without a clear beat get the full brightness range for the volume
-        limit = 1 - BEAT_HEADROOM if self.beats.since_kick < BEAT_TIMEOUT else 1.0
+        limit = 1 - BEAT_HEADROOM if (self.kicks or self.beats).since_kick < BEAT_TIMEOUT else 1.0
         self.volume_limit += (limit - self.volume_limit) * (1 - math.exp(-DT / 0.5))
 
         base = self.volume * self.volume_limit
@@ -360,7 +451,7 @@ class Analyzer:
         self.saturation += (saturation - self.saturation) * step
 
 
-def reaction_time(detect_beats: bool, beats_only: bool, follow_tempo: bool = True) -> float:
+def reaction_time(detect_beats: bool, beats_only: bool, follow_tempo: bool = False) -> float:
     """How many seconds after a kick the brightness jumps, found by playing fake kicks to an Analyzer."""
     count = 20
     spacing = RATE // 2 + HOP // 16  # not a multiple of HOP, so the kicks land on different parts of a chunk
@@ -385,6 +476,19 @@ def reaction_time(detect_beats: bool, beats_only: bool, follow_tempo: bool = Tru
             update = next(i for i, value in enumerate(after, first) if value >= halfway)
             delays.append((update + 1) * DT - start / RATE)
     return sum(delays) / len(delays) if delays else 0.0
+
+
+def look_ahead_reaction_time() -> float:
+    """How many seconds after a kick LookAheadBeatDetector finds it, measured with fake kicks like above."""
+    count = 12
+    spacing = RATE // 2 + HOP // 16
+    t = np.arange(spacing) / RATE
+    song = np.tile(0.8 * np.sin(2 * np.pi * 60 * t) * np.exp(-t / 0.1), count).astype(np.float32)
+
+    detector = LookAheadBeatDetector()
+    delays = [end / RATE % (spacing / RATE) for end in range(HOP, len(song) + 1, HOP)
+              if detector.update(song[end - HOP:end])]
+    return sum(delays) / len(delays)
 
 
 def hue_reaction_time(fft_size: int = FFT_SIZE) -> float:
@@ -609,8 +713,10 @@ def print_preview(hsv: HSV | None, analyzer: Analyzer) -> None:
         r, g, b = (round(c * 255) for c in colorsys.hsv_to_rgb(*hsv))
         bar = " " * round(hsv[2] * 40)
         tempo = analyzer.beats.tempo
-        bpm = f"{tempo.bpm:3.0f}" if tempo.locked else "  ?"
-        text = (f"{bpm} BPM  {analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
+        bpm = ""
+        if analyzer.beats.follow_tempo:
+            bpm = f"{tempo.bpm:3.0f} BPM  " if tempo.locked else "  ? BPM  "
+        text = (f"{bpm}{analyzer.loudest_hz:5.0f} Hz  hue {hsv[0] * 360:3.0f}  sat {hsv[1] * 100:3.0f}  "
                 f"val {hsv[2] * 100:3.0f}  "
                 f"{'BEAT' if analyzer.flash > 0.5 else '    '}  \033[48;2;{r};{g};{b}m{bar}\033[0m")
     print(f"\r\033[K{text}", end="", flush=True)
@@ -625,7 +731,8 @@ class Args(argparse.Namespace):
     device: str | None = None
     beats: bool = True
     beats_only: bool = False
-    tempo: bool = True
+    tempo: bool = False
+    look_ahead: bool = True
     cycle_hue: bool = False
     preview: bool = False
     dry_run: bool = False
@@ -641,7 +748,10 @@ def main() -> None:
     _ = parser.add_argument("--beats", action=argparse.BooleanOptionalAction,
                             help="flash and nudge the hue on beats (default: on)")
     _ = parser.add_argument("--tempo", action=argparse.BooleanOptionalAction,
-                            help="flash on the beats of the song's tempo instead of on every kick (default: on)")
+                            help="flash evenly on the song's tempo instead of on every kick (default: off)")
+    _ = parser.add_argument("--look-ahead", action=argparse.BooleanOptionalAction,
+                            help="use the time from --speaker-latency to tell kicks and bass notes apart, "
+                            + "not used with --tempo (default: on)")
     _ = parser.add_argument("--beats-only", action="store_true",
                             help="only flash on beats, ignoring the volume and frequency")
     _ = parser.add_argument("--cycle-hue", action="store_true",
@@ -669,7 +779,9 @@ def main() -> None:
     _ = signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     # The hue is slower than the brightness, so it gets its own shorter delay to have both match the speakers
-    delay = hue_delay = 0.0
+    # Same for the kicks, if there is enough time to look ahead
+    delay = hue_delay = kick_delay = 0.0
+    look_ahead = False
     fft_size = FFT_SIZE
     if args.speaker_latency > 0:
         speaker_latency = args.speaker_latency / 1000
@@ -677,6 +789,14 @@ def main() -> None:
         delay = max(speaker_latency - own_latency, 0.0)
         print(f"Matching speakers that are {args.speaker_latency:.0f} ms late:")
         print(f"  brightness is already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms")
+        if args.beats and args.look_ahead and not args.tempo:
+            own_latency = CAPTURE_LATENCY + look_ahead_reaction_time() + NETWORK_LATENCY
+            look_ahead = speaker_latency >= own_latency
+            if look_ahead:
+                kick_delay = speaker_latency - own_latency
+                print(f"  kicks are found after {own_latency * 1000:.0f} ms, adding {kick_delay * 1000:.0f} ms")
+            else:
+                print(f"  that's too short to look ahead for kicks, which needs {own_latency * 1000:.0f} ms")
         if not args.beats_only:  # there the hue only changes on beats
             if args.auto_scale_fft:
                 fft_size = biggest_fft_size(speaker_latency - CAPTURE_LATENCY - NETWORK_LATENCY)
@@ -696,15 +816,17 @@ def main() -> None:
     audio = SystemAudio(args.device)
     spotify = Spotify()
     analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue,
-                        fft_size=fft_size, follow_tempo=args.tempo)
+                        fft_size=fft_size, follow_tempo=args.tempo, look_ahead=look_ahead)
     live = False
     print("Listening, press Ctrl+C to stop")
     try:
-        chunks, hue_chunks = itertools.tee(audio.chunks())
-        for chunk, hue_chunk in zip(delayed(chunks, delay), delayed(hue_chunks, hue_delay)):
+        chunks, hue_chunks, kick_chunks = itertools.tee(audio.chunks(), 3)
+        for chunk, hue_chunk, kick_chunk in zip(delayed(chunks, delay), delayed(hue_chunks, hue_delay),
+                                                delayed(kick_chunks, kick_delay)):
             if spotify.new_song(delay):
                 analyzer.new_song()
-            hsv = analyzer.update(chunk, hue_chunk, PAUSE_HOLD if spotify.just_paused(delay) else SILENCE_HOLD)
+            hsv = analyzer.update(chunk, hue_chunk, kick_chunk,
+                                  PAUSE_HOLD if spotify.just_paused(delay) else SILENCE_HOLD)
             if strip and hsv:
                 strip.show(to_rgbw(*hsv))
             elif strip and live:
