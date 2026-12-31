@@ -33,10 +33,10 @@ class LedStrip {
         unsigned long lastLiveTime = 0;
         unsigned long liveTimeoutMillis = 0;
 
-        SmoothPin redPin;
-        SmoothPin greenPin;
-        SmoothPin bluePin;
-        SmoothPin whitePin;
+        GammaSmoothPin redPin;
+        GammaSmoothPin greenPin;
+        GammaSmoothPin bluePin;
+        SmoothPin whitePin; // no gamma correction, it makes the white look too dim
 
         std::list<LEDCommand> callList;
 

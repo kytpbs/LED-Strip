@@ -1,28 +1,9 @@
 #include "SmoothPin.h"
 
-constexpr int MAX_VALUE = 255;
 constexpr float GAMMA = 2.2;
-// The gamma curve squeezes the dark half into very small duties, 8 bits is not enough to fade through them smoothly
-constexpr uint8_t PWM_BITS = 12;
-constexpr int MAX_DUTY = (1 << PWM_BITS) - 1;
 
-/**
- * Eyes are much more sensitive to changes in dim light than in bright light, so a linear duty looks wrong.
- * This makes equal steps in value look like equal steps in brightness.
- */
-static int toDuty(int value, bool activeLow) {
-    value = constrain(value, 0, MAX_VALUE);
-    const int level = activeLow ? MAX_VALUE - value : value;
-    int duty = lrintf(powf(level / static_cast<float>(MAX_VALUE), GAMMA) * MAX_DUTY);
-    if (level > 0 && duty == 0) {
-        duty = 1; // only 0 should be fully off
-    }
-    return activeLow ? MAX_DUTY - duty : duty;
-}
-
-SmoothPin::SmoothPin(uint8_t pin, bool activeLow) {
+SmoothPin::SmoothPin(uint8_t pin) {
     this->pin = pin;
-    this->activeLow = activeLow;
     pinMode(pin, OUTPUT);
 #ifdef ARDUINO_ARCH_ESP32
     analogWriteResolution(pin, PWM_BITS);
@@ -73,5 +54,22 @@ void SmoothPin::update() {
 }
 
 void SmoothPin::writeToPin() {
-    analogWrite(this->pin, toDuty(this->currentValue, this->activeLow));
+    analogWrite(this->pin, this->toDuty(this->currentValue));
+}
+
+int SmoothPin::toDuty(int value) const {
+    value = constrain(value, 0, MAX_VALUE);
+    return lrintf(value / static_cast<float>(MAX_VALUE) * MAX_DUTY);
+}
+
+GammaSmoothPin::GammaSmoothPin(uint8_t pin, bool activeLow) : SmoothPin(pin), activeLow(activeLow) {}
+
+int GammaSmoothPin::toDuty(int value) const {
+    value = constrain(value, 0, MAX_VALUE);
+    const int level = this->activeLow ? MAX_VALUE - value : value;
+    int duty = lrintf(powf(level / static_cast<float>(MAX_VALUE), GAMMA) * MAX_DUTY);
+    if (level > 0 && duty == 0) {
+        duty = 1; // only 0 should be fully off
+    }
+    return this->activeLow ? MAX_DUTY - duty : duty;
 }
