@@ -15,6 +15,7 @@ Usage:
   python3 tools/music_sync.py              stream to the strip
   python3 tools/music_sync.py --preview    also show the color in the terminal
   python3 tools/music_sync.py --beats-only only flash on beats, dark in between, with a new color each time
+  python3 tools/music_sync.py --no-tempo   flash on every kick, instead of following the tempo
   python3 tools/music_sync.py --no-beats   ignore beats, only follow the volume and frequency
   python3 tools/music_sync.py --cycle-hue  slowly change which color each frequency has, so treble turns red, then green...
   python3 tools/music_sync.py --dry-run    only show it in the terminal, don't touch the strip
@@ -211,7 +212,8 @@ class BeatDetector:
     MIN_RISE = 0.02  # ignores tiny wobbles when the bass is steady
     HISTORY = round(1.5 / DT)  # updates
 
-    def __init__(self) -> None:
+    def __init__(self, follow_tempo: bool = True) -> None:
+        self.follow_tempo = follow_tempo
         self.window = np.hanning(self.FFT_SIZE) * 4 / self.FFT_SIZE
         hz = np.fft.rfftfreq(self.FFT_SIZE, 1 / RATE)
         self.bass = (hz >= 30) & (hz <= 150)
@@ -241,7 +243,7 @@ class BeatDetector:
         hit = bass_rise / (self.usual_bass_rise + 1e-3) + rise / (self.usual_rise + 1e-4)
         on_tempo = self.tempo.update(min(hit, 12.0))
 
-        beat = on_tempo and self.since_kick < BEAT_TIMEOUT if self.tempo.locked else kick
+        beat = on_tempo and self.since_kick < BEAT_TIMEOUT if self.follow_tempo and self.tempo.locked else kick
         beat = beat and self.since_beat >= BEAT_MIN_GAP
         if beat:
             self.since_beat = 0.0
@@ -261,7 +263,7 @@ class BeatDetector:
 @final
 class Analyzer:
     def __init__(self, detect_beats: bool = True, beats_only: bool = False, cycle_hue: bool = False,
-                 fft_size: int = FFT_SIZE) -> None:
+                 fft_size: int = FFT_SIZE, follow_tempo: bool = True) -> None:
         self.detect_beats = detect_beats
         self.beats_only = beats_only
         self.cycle_hue = cycle_hue
@@ -279,7 +281,7 @@ class Analyzer:
         self.hue_offset = 0.0  # degrees, only changes with cycle_hue
         self.saturation = 1.0
         self.volume = 0.0
-        self.beats = BeatDetector()
+        self.beats = BeatDetector(follow_tempo)
         self.flash = 0.0  # 1 right on a beat, then fades to 0
         self.hue_kick = 0.0  # same, but for the hue
         self.volume_limit = 1.0
@@ -289,7 +291,7 @@ class Analyzer:
     def new_song(self) -> None:
         """Forgets how loud the last song was and what its beats looked like."""
         self.peak_rms = max(self.peak_rms * NEW_SONG_GAIN, SILENCE_RMS)
-        self.beats = BeatDetector()
+        self.beats = BeatDetector(self.beats.follow_tempo)
 
     def update(self, chunk: Chunk, hue_chunk: Chunk, silence_hold: float = SILENCE_HOLD) -> HSV | None:
         """Returns (hue, saturation, value), each 0-1, or None when nothing is playing.
@@ -358,7 +360,7 @@ class Analyzer:
         self.saturation += (saturation - self.saturation) * step
 
 
-def reaction_time(detect_beats: bool, beats_only: bool) -> float:
+def reaction_time(detect_beats: bool, beats_only: bool, follow_tempo: bool = True) -> float:
     """How many seconds after a kick the brightness jumps, found by playing fake kicks to an Analyzer."""
     count = 20
     spacing = RATE // 2 + HOP // 16  # not a multiple of HOP, so the kicks land on different parts of a chunk
@@ -366,7 +368,7 @@ def reaction_time(detect_beats: bool, beats_only: bool) -> float:
     kick = 0.8 * np.sin(2 * np.pi * 60 * t) * np.exp(-t / 0.1)
     song = np.tile(kick, count).astype(np.float32)
 
-    analyzer = Analyzer(detect_beats, beats_only)
+    analyzer = Analyzer(detect_beats, beats_only, follow_tempo=follow_tempo)
     values: list[float] = []
     for end in range(HOP, len(song) + 1, HOP):
         chunk = song[end - HOP:end]
@@ -623,6 +625,7 @@ class Args(argparse.Namespace):
     device: str | None = None
     beats: bool = True
     beats_only: bool = False
+    tempo: bool = True
     cycle_hue: bool = False
     preview: bool = False
     dry_run: bool = False
@@ -637,6 +640,8 @@ def main() -> None:
     _ = parser.add_argument("--device", help="audio source to use, see 'pactl list short sources' (default: what's playing)")
     _ = parser.add_argument("--beats", action=argparse.BooleanOptionalAction,
                             help="flash and nudge the hue on beats (default: on)")
+    _ = parser.add_argument("--tempo", action=argparse.BooleanOptionalAction,
+                            help="flash on the beats of the song's tempo instead of on every kick (default: on)")
     _ = parser.add_argument("--beats-only", action="store_true",
                             help="only flash on beats, ignoring the volume and frequency")
     _ = parser.add_argument("--cycle-hue", action="store_true",
@@ -668,7 +673,7 @@ def main() -> None:
     fft_size = FFT_SIZE
     if args.speaker_latency > 0:
         speaker_latency = args.speaker_latency / 1000
-        own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only) + NETWORK_LATENCY
+        own_latency = CAPTURE_LATENCY + reaction_time(args.beats, args.beats_only, args.tempo) + NETWORK_LATENCY
         delay = max(speaker_latency - own_latency, 0.0)
         print(f"Matching speakers that are {args.speaker_latency:.0f} ms late:")
         print(f"  brightness is already about {own_latency * 1000:.0f} ms late, adding {delay * 1000:.0f} ms")
@@ -691,7 +696,7 @@ def main() -> None:
     audio = SystemAudio(args.device)
     spotify = Spotify()
     analyzer = Analyzer(detect_beats=args.beats, beats_only=args.beats_only, cycle_hue=args.cycle_hue,
-                        fft_size=fft_size)
+                        fft_size=fft_size, follow_tempo=args.tempo)
     live = False
     print("Listening, press Ctrl+C to stop")
     try:
